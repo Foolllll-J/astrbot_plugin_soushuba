@@ -78,6 +78,17 @@
                 "hint": "填写用户 ID 列表。这些用户不允许购买/下载附件。留空则不限制。",
                 "default": []
             },
+            "min_group_level": {
+                "description": "下载最低群等级",
+                "type": "int",
+                "hint": "仅 QQ 群聊生效。0 表示不限制。",
+                "slider": {
+                    "min": 0,
+                    "max": 100,
+                    "step": 1
+                },
+                "default": 0
+            },
             "daily_user_coin_limit": {
                 "description": "单用户每日金币上限",
                 "type": "int",

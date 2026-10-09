@@ -109,6 +109,14 @@ class SxsyFlow:
         ):
             yield event.plain_result("你没有下载权限")
             return
+        ok_level, cur_level, need_level = self.search_service.check_group_level(
+            event, event.is_admin()
+        )
+        if not ok_level:
+            yield event.plain_result(
+                f"下载需群等级≥{need_level}级，你当前{cur_level}级，暂无下载权限"
+            )
+            return
         user_id = self._get_user_id(event)
         if post is None:
             items = self.cache.get_search_items(user_id)
@@ -169,6 +177,14 @@ class SxsyFlow:
             self._get_user_id(event), event.is_admin()
         ):
             yield event.plain_result("你没有下载权限")
+            return
+        ok_level, cur_level, need_level = self.search_service.check_group_level(
+            event, event.is_admin()
+        )
+        if not ok_level:
+            yield event.plain_result(
+                f"下载需群等级≥{need_level}级，你当前{cur_level}级，暂无下载权限"
+            )
             return
         user_id = self._get_user_id(event)
         attachments = self.cache.get_pending_attachments(user_id)

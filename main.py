@@ -80,7 +80,10 @@ class SoushuBaLinkExtractorPlugin(Star):
         )
         allow_users = download_cfg.get("allow_users", ["0"])
         ban_download_users = download_cfg.get("ban_download_users", [])
-        self.search_service.set_access_control(allow_users, ban_download_users)
+        min_group_level = download_cfg.get("min_group_level", 0)
+        self.search_service.set_access_control(
+            allow_users, ban_download_users, min_group_level
+        )
         self.ssb_flow = SsbFlow(
             self.search_service,
             self.ssb_download,

@@ -49,11 +49,13 @@ class SearchService:
         self.last_ssb_search_time = 0
         self._allow_users: list[str] = []
         self._ban_download_users: list[str] = []
+        self._min_group_level: int = 0
 
     def set_access_control(
         self,
         allow_users: Iterable[str] | None,
         ban_download_users: Iterable[str] | None = None,
+        min_group_level: int = 0,
     ) -> None:
         self._allow_users = [
             str(x).strip() for x in (allow_users or []) if str(x).strip()
@@ -61,6 +63,46 @@ class SearchService:
         self._ban_download_users = [
             str(x).strip() for x in (ban_download_users or []) if str(x).strip()
         ]
+        try:
+            self._min_group_level = max(int(min_group_level), 0)
+        except (TypeError, ValueError):
+            self._min_group_level = 0
+
+    @property
+    def min_group_level(self) -> int:
+        return self._min_group_level
+
+    def check_group_level(self, event, is_admin: bool) -> tuple[bool, int, int]:
+        """检查下载群等级，仅读消息自带的 sender.level，不调接口。
+
+        Args:
+            event: AstrBot 消息事件。
+            is_admin: 是否为 Bot 管理员，管理员直接放行。
+
+        Returns:
+            (是否放行, 当前等级, 要求等级)。无需拦截时当前等级为 0；
+            等级缺失或解析异常时放行。
+        """
+        threshold = max(int(self._min_group_level or 0), 0)
+        if threshold <= 0 or is_admin:
+            return True, 0, threshold
+        try:
+            if not event.get_group_id():
+                return True, 0, threshold
+        except Exception:
+            return True, 0, threshold
+        try:
+            raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+            sender = raw.get("sender") if hasattr(raw, "get") else None
+            level = sender.get("level") if isinstance(sender, dict) else None
+            if level is None:
+                return True, 0, threshold
+            current = int(level)
+        except Exception:
+            return True, 0, threshold
+        if current >= threshold:
+            return True, current, threshold
+        return False, current, threshold
 
     def is_download_allowed(self, user_id: str, is_admin: bool) -> bool:
         if str(user_id) in set(self._ban_download_users):
@@ -219,6 +261,8 @@ class SearchService:
         tip = f"可继续发送 /{command} 序号 下载对应附件。"
         if is_admin_only:
             tip += " 当前下载功能仅管理员可用。"
+        if self._min_group_level > 0:
+            tip += f" 下载需群等级≥{self._min_group_level}级。"
         return tip
 
     def _append_search_result_tip(self, reply: str, command: str) -> str:
