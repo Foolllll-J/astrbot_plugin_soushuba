@@ -40,7 +40,15 @@ class SsbFlow:
         await event.send(event.plain_result(text))
 
     async def _exec_ssb_search(self, keyword: str):
-        """Execute ssb_search with direct-first, proxy fallback + cache refresh on connection error."""
+        """Execute ssb_search with direct-first, proxy fallback + cache refresh.
+
+        刷新触发两类：
+        - 网络层异常（NETWORK_ERRORS）：沿用旧逻辑；
+        - 登录/搜索页判定旧网址可能失效（404 登录页等）：刷新后重试一次。
+        stale 标记随本次 ssb_search 返回值传递，不读共享字段
+        （SearchService 被搜索与下载并发共用，共享标记会被覆盖）。
+        对外仍返回 3 元组，内部第 4 个元素仅用于刷新判定。
+        """
         for attempt in range(2):
             try:
                 try:
@@ -52,16 +60,39 @@ class SsbFlow:
                             result[1] != SearchService.SSB_URL_NOT_FOUND_MESSAGE
                             or not self._has_proxy()
                         ):
-                            return result
+                            if (
+                                not result[0]
+                                and attempt == 0
+                                and len(result) > 3
+                                and result[3]
+                            ):
+                                logger.warning(
+                                    "[SSB] 登录/搜索页异常疑似网址变更，刷新缓存后重试..."
+                                )
+                                self.search_service.url_resolver.invalidate_ssb_url_cache()
+                                continue
+                            return result[0], result[1], result[2]
                         logger.warning("[SSB] 直连未找到有效网址，回退代理搜索...")
                 except NETWORK_ERRORS:
                     if not self._has_proxy():
                         raise
                     logger.warning("[SSB] 直连搜索失败，回退代理搜索...")
                 async with self.session_factory() as session:
-                    return await self.search_service.ssb_search(
+                    result = await self.search_service.ssb_search(
                         session, keyword, self.target_domains
                     )
+                    if (
+                        not result[0]
+                        and attempt == 0
+                        and len(result) > 3
+                        and result[3]
+                    ):
+                        logger.warning(
+                            "[SSB] 登录/搜索页异常疑似网址变更，刷新缓存后重试..."
+                        )
+                        self.search_service.url_resolver.invalidate_ssb_url_cache()
+                        continue
+                    return result[0], result[1], result[2]
             except NETWORK_ERRORS as e:
                 if attempt == 0:
                     logger.warning(

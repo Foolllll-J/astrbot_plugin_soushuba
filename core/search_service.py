@@ -20,6 +20,16 @@ class SearchService:
     SSB_URL_NOT_FOUND_MESSAGE = " 无法获取搜书吧最新网址，请稍后再试。"
     SSB_LOGIN_RETRY_ATTEMPTS = 2
     SSB_LOGIN_RETRY_DELAY = 1.0
+    # 登录失败原因中，意味着旧网址可能已失效、值得刷新缓存重试的子集。
+    # 保持最小集合：登录页整体异常（404 在此）与缺 formhash。
+    # 其余原因（账密错误、验证码、风控停留登录页）刷新也救不了。
+    SSB_URL_STALE_LOGIN_REASONS = frozenset(
+        {
+            "login_page_status",
+            "login_page_missing_formhash",
+            "login_connection_error",
+        }
+    )
     SXSY_SEARCH_RETRY_ATTEMPTS = 2
     SXSY_SEARCH_RETRY_DELAY = 1.0
 
@@ -200,6 +210,9 @@ class SearchService:
             "login_failed_unexpected_page",
         }
 
+    def is_ssb_url_stale_login_reason(self, reason: str) -> bool:
+        return reason in self.SSB_URL_STALE_LOGIN_REASONS
+
     def _get_search_result_download_tip(self, command: str) -> str:
         allow_users = self._allow_users
         is_admin_only = "0" in allow_users
@@ -311,8 +324,12 @@ class SearchService:
         base_url: str,
         username: str,
         password: str,
-    ) -> tuple[bool, str]:
-        """参考 ssb.py 的登录逻辑"""
+    ) -> tuple[bool, str, str]:
+        """参考 ssb.py 的登录逻辑。
+
+        返回 (成功与否, 提示文案, 失败原因码)。原因码随本次调用返回，
+        调用方不得依赖共享字段（SearchService 被搜索与下载并发共用）。
+        """
         try:
             login_url = urljoin(base_url, "member.php?mod=logging&action=login")
             login_post_url = urljoin(
@@ -343,13 +360,17 @@ class SearchService:
                         ):
                             await asyncio.sleep(self.SSB_LOGIN_RETRY_DELAY)
                             continue
-                        return False, message
+                        return False, message, "login_page_status"
 
                     formhash = self._extract_formhash(html)
                     if not formhash:
                         health_error = self.url_resolver.check_ssb_page_health(html)
                         if health_error:
-                            return False, f"搜书吧登录异常：{health_error}，请稍后重试。"
+                            return (
+                                False,
+                                f"搜书吧登录异常：{health_error}，请稍后重试。",
+                                "login_page_missing_formhash",
+                            )
                         title = self._extract_page_title(html)
                         message = self._get_ssb_login_failure_message(
                             "login_page_missing_formhash",
@@ -367,7 +388,7 @@ class SearchService:
                         ):
                             await asyncio.sleep(self.SSB_LOGIN_RETRY_DELAY)
                             continue
-                        return False, message
+                        return False, message, "login_page_missing_formhash"
 
                     logger.debug(f"[SSB 登录] 获取到 formhash: {formhash}")
 
@@ -397,7 +418,7 @@ class SearchService:
                         logger.debug(f"[SSB 登录] 登录验证成功: {username}")
                         cookies = {c.key: c.value for c in session.cookie_jar}
                         self._save_ssb_cookies(username, cookies)
-                        return True, ""
+                        return True, "", "ok"
 
                     reason, message = self._classify_ssb_login_verification_failure(
                         final_url, html, username
@@ -411,15 +432,19 @@ class SearchService:
                     ):
                         await asyncio.sleep(self.SSB_LOGIN_RETRY_DELAY)
                         continue
-                    return False, message
+                    return False, message, reason
         except ProxyError:
             raise
         except aiohttp.ClientConnectorError as e:
             logger.error(f"[SSB 登录] 连接异常: {e}")
-            return False, self._get_ssb_login_failure_message("login_connection_error")
+            return (
+                False,
+                self._get_ssb_login_failure_message("login_connection_error"),
+                "login_connection_error",
+            )
         except Exception as e:
             logger.error(f"[SSB 登录] 异常: {e}")
-        return False, "搜书吧登录时发生异常，请稍后重试。"
+        return False, "搜书吧登录时发生异常，请稍后重试。", "login_exception"
 
     async def find_ssb_latest_url(
         self, session: aiohttp.ClientSession, target_domains: list[str],
@@ -434,10 +459,11 @@ class SearchService:
         session: aiohttp.ClientSession,
         keyword: str,
         target_domains: list[str],
-    ) -> tuple[bool, str, list[SsbSearchItem]]:
+    ) -> tuple[bool, str, list[SsbSearchItem], bool]:
+        """搜索。第四个返回值为本次失败是否疑似旧网址失效，可触发刷新重试。"""
         ssb_auth = self.auth_cfg.get("ssb", "")
         if not ssb_auth or "&" not in ssb_auth:
-            return False, " 请先在插件配置中设置 ssb_auth (格式: 账号&密码)。", []
+            return False, " 请先在插件配置中设置 ssb_auth (格式: 账号&密码)。", [], False
 
         username, password = ssb_auth.split("&", 1)
 
@@ -446,7 +472,7 @@ class SearchService:
         except ProxyError:
             raise
         if not base_url:
-            return False, self.SSB_URL_NOT_FOUND_MESSAGE, []
+            return False, self.SSB_URL_NOT_FOUND_MESSAGE, [], False
 
         parsed = urlparse(base_url)
         base_url = f"{parsed.scheme}://{parsed.netloc}/"
@@ -473,11 +499,12 @@ class SearchService:
 
         if not is_logged_in:
             logger.debug(f"[SSB 搜索] Cookie 失效或未登录，尝试登录: {username}")
-            login_ok, login_message = await self._ssb_login(
+            login_ok, login_message, login_reason = await self._ssb_login(
                 session, base_url, username, password
             )
             if not login_ok:
-                return False, f" {login_message}", []
+                url_stale = self.is_ssb_url_stale_login_reason(login_reason)
+                return False, f" {login_message}", [], url_stale
 
         search_url = urljoin(base_url, "search.php?mod=forum")
 
@@ -489,7 +516,12 @@ class SearchService:
                 logger.error(
                     f"[SSB 搜索] 访问搜索页失败: {search_url}, Status: {resp.status}"
                 )
-                return False, "❌ 搜书吧访问异常，请稍后重试", []
+                return (
+                    False,
+                    "❌ 搜书吧访问异常，请稍后重试",
+                    [],
+                    resp.status in (404, 410),
+                )
             html = await self.url_resolver.get_text(resp)
             fh_match = re.search(r'name="formhash" value="([a-f0-9]+)"', html)
             if fh_match:
@@ -517,12 +549,22 @@ class SearchService:
                 logger.error(
                     f"[SSB 搜索] POST 搜索请求失败: {search_url}, Status: {p_resp.status}"
                 )
-                return False, "❌ 搜书吧搜索请求失败，请稍后重试", []
+                return (
+                    False,
+                    "❌ 搜书吧搜索请求失败，请稍后重试",
+                    [],
+                    p_resp.status in (404, 410),
+                )
             html = await self.url_resolver.get_text(p_resp)
             logger.debug(f"[SSB 搜索] 搜索响应 URL: {p_resp.url}, 长度: {len(html)}")
 
         if "对不起，没有找到匹配结果。" in html:
-            return False, f"📦 搜书吧未找到与 “{keyword}” 相关的搜索结果。", []
+            return (
+                False,
+                f"📦 搜书吧未找到与 “{keyword}” 相关的搜索结果。",
+                [],
+                False,
+            )
 
         soup = BeautifulSoup(html, "lxml")
         items = soup.select("div#threadlist ul li.pbw")
@@ -535,7 +577,7 @@ class SearchService:
                 f"[SSB 搜索] 未解析到结果 item，页面特征: title={title or '-'}, "
                 f"body_len={len(html)}, snippet={snippet}"
             )
-            return False, "❌ 无法获取搜索结果，请稍后重试。", []
+            return False, "❌ 无法获取搜索结果，请稍后重试。", [], False
 
         results = []
         items_out: list[SsbSearchItem] = []
@@ -560,7 +602,7 @@ class SearchService:
             + "\n\u200b\n".join(results)
         )
         reply = self._append_search_result_tip(reply, "ssb")
-        return True, reply, items_out
+        return True, reply, items_out, False
 
     async def sxsy_search(
         self, session: aiohttp.ClientSession, keyword: str

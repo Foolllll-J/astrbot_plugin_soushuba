@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 from astrbot.api import logger
 
 from .http_session import (
+    NETWORK_ERRORS,
     ProxyError,
     is_definitely_proxy_error,
 )
@@ -245,12 +246,55 @@ class UrlResolver:
             return "页面内容异常"
         return None
 
+    async def probe_ssb_login_page(
+        self,
+        session: aiohttp.ClientSession,
+        base_url: str,
+    ) -> tuple[bool, str]:
+        """深探 SSB 登录页：首页正常但 member.php 已 404 时应判失败。
+
+        网络层异常直接抛出，由调用方决定是否回退直连；
+        仅站点侧失败（状态码/内容）以元组返回。
+        """
+        login_url = urljoin(
+            self.normalize_base_url(base_url),
+            "member.php?mod=logging&action=login",
+        )
+        try:
+            async with session.get(
+                login_url,
+                headers=self.headers,
+                timeout=15,
+                ssl=False,
+                allow_redirects=True,
+            ) as response:
+                if response.status != 200:
+                    return False, f"登录页 HTTP {response.status}"
+                html_content = await self.get_text(response)
+                content_error = self.check_ssb_page_health(html_content)
+                if content_error:
+                    return False, content_error
+                return True, f"HTTP {response.status}"
+        except asyncio.TimeoutError:
+            raise asyncio.TimeoutError("登录页请求超时") from None
+        except Exception as e:
+            if is_definitely_proxy_error(e):
+                raise ProxyError(str(e)) from e
+            if isinstance(e, NETWORK_ERRORS):
+                raise
+            return False, str(e)
+
     async def probe_site_access(
         self,
         session: aiohttp.ClientSession,
         url: str,
         site_key: str,
     ) -> tuple[bool, str, str]:
+        """探测站点可访问性。
+
+        网络层异常直接抛出，由调用方决定是否回退直连；
+        仅站点侧失败（状态码/内容）以元组返回。
+        """
         try:
             async with session.get(
                 url,
@@ -269,6 +313,16 @@ class UrlResolver:
                         content_error = self.check_sxsy_page_health(html_content)
                     if content_error:
                         return False, content_error, self.normalize_base_url(final_url)
+                    if site_key == "ssb":
+                        login_ok, login_detail = await self.probe_ssb_login_page(
+                            session, final_url
+                        )
+                        if not login_ok:
+                            return (
+                                False,
+                                login_detail,
+                                self.normalize_base_url(final_url),
+                            )
                     return (
                         True,
                         f"HTTP {response.status}",
@@ -280,8 +334,10 @@ class UrlResolver:
                     self.normalize_base_url(final_url),
                 )
         except asyncio.TimeoutError:
-            return False, "请求超时", self.normalize_base_url(url)
+            raise
         except Exception as e:
             if is_definitely_proxy_error(e):
                 raise ProxyError(str(e)) from e
+            if isinstance(e, NETWORK_ERRORS):
+                raise
             return False, str(e), self.normalize_base_url(url)
