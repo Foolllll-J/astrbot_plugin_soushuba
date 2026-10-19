@@ -8,7 +8,6 @@ import random
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.api import logger
-import astrbot.api.message_components as Comp
 
 from .core.url_resolver import UrlResolver
 from .core.search_service import SearchService
@@ -127,12 +126,12 @@ class SoushuBaLinkExtractorPlugin(Star):
     def _get_sxsy_search_base_url(self) -> Optional[str]:
         return self.url_resolver.get_sxsy_search_base_url()
 
-    async def _extract_sxsy_nav_image_url(
+    async def _extract_sxsy_nav_link(
         self,
         session: aiohttp.ClientSession,
         nav_url: str = "https://sxsy.org/",
     ) -> Optional[str]:
-        return await self.url_resolver.extract_sxsy_nav_image_url(session, nav_url)
+        return await self.url_resolver.extract_sxsy_nav_link(session, nav_url)
 
     async def _get_text(self, response: aiohttp.ClientResponse) -> str:
         return await self.url_resolver.get_text(response)
@@ -160,26 +159,18 @@ class SoushuBaLinkExtractorPlugin(Star):
         if len(args) < 2:
             try:
                 async with self.session_factory() as session:
-                    nav_image_url = await self.url_resolver.extract_sxsy_nav_image_url(
-                        session
-                    )
+                    nav_link = await self._extract_sxsy_nav_link(session)
             except ProxyError:
-                logger.warning("[SXSY] 代理连接失败，回退直连获取导航图...")
+                logger.warning("[SXSY] 代理连接失败，回退直连获取导航链接...")
                 async with aiohttp.ClientSession() as session:
-                    nav_image_url = await self.url_resolver.extract_sxsy_nav_image_url(
-                        session
-                    )
+                    nav_link = await self._extract_sxsy_nav_link(session)
             except Exception as e:
-                logger.error(f"[获取sxsy导航图] 错误: {e}")
-                nav_image_url = None
-            if nav_image_url:
-                chain = [
-                    Comp.Plain("🌸 成功获取尚香书苑最新网址："),
-                    Comp.Image.fromURL(nav_image_url),
-                ]
-                yield event.chain_result(chain)
+                logger.error(f"[获取sxsy导航链接] 错误: {e}")
+                nav_link = None
+            if nav_link:
+                yield event.plain_result(f"🌸 成功获取尚香书苑最新网址：\n{nav_link}")
                 return
-            failure_message = "❌ 抱歉，尚香书苑导航站目前无法访问或未找到导航图。"
+            failure_message = "❌ 抱歉，尚香书苑导航站目前无法访问或未找到最新网址。"
             configured_url = self._get_sxsy_search_base_url()
             if configured_url:
                 failure_message += (

@@ -163,6 +163,11 @@ class SsbFlow:
 
         yield event.plain_result(f"🔍 正在搜书吧搜索: {keyword}...")
         ok, message, items = await self._exec_ssb_search(keyword)
+        is_admin = event.is_admin()
+        if ok and self.search_service.is_download_allowed(
+            self._get_user_id(event), is_admin
+        ) and self.search_service.check_group_level(event, is_admin)[0]:
+            message = self.search_service._append_search_result_tip(message, "ssb")
         yield event.plain_result(message)
         if not ok:
             return

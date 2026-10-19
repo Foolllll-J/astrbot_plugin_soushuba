@@ -14,6 +14,14 @@ from .http_session import (
 )
 
 
+# 发布页把最新地址写在 JS 的 CONFIG 里
+_SXSY_NAV_SITE_RE = re.compile(r"""websiteUrl\s*[:=]\s*["'](https?://[^"']+)["']""", re.I)
+_SXSY_NAV_DOMAIN_RE = re.compile(r"""latestDomain\s*[:=]\s*["']([^"']+)["']""", re.I)
+_SXSY_NAV_DOMTEXT_RE = re.compile(
+    r"""id=["']domainText["'][^>]*>\s*([^<]{1,120}?)\s*<""", re.I
+)
+
+
 class UrlResolver:
     def __init__(self, headers: dict, auth_cfg: dict, target_domains: List[str]):
         self.headers = headers
@@ -110,7 +118,26 @@ class UrlResolver:
             logger.error(f"访问 {url} 失败: {e}")
         return None
 
-    async def extract_sxsy_nav_image_url(
+    def parse_sxsy_nav_link(self, html: str) -> Optional[str]:
+        content = html or ""
+        match = _SXSY_NAV_SITE_RE.search(content)
+        if match:
+            return match.group(1).strip().rstrip("/")
+
+        match = _SXSY_NAV_DOMAIN_RE.search(content) or _SXSY_NAV_DOMTEXT_RE.search(
+            content
+        )
+        if not match:
+            return None
+        domain = match.group(1).strip().strip("/")
+        if "://" in domain:
+            domain = urlparse(domain).netloc or domain
+        # example.com 是页面模板默认值，未替换时不能当成有效地址
+        if domain == "example.com" or "." not in domain or " " in domain:
+            return None
+        return f"https://{domain}"
+
+    async def extract_sxsy_nav_link(
         self,
         session: aiohttp.ClientSession,
         nav_url: str = "https://sxsy.org/",
@@ -125,52 +152,14 @@ class UrlResolver:
             ) as response:
                 if response.status != 200:
                     return None
-                final_url = str(response.url)
                 html_content = await self.get_text(response)
-
-            soup = BeautifulSoup(html_content, "lxml")
-            og_image = soup.find("meta", attrs={"property": "og:image"})
-            if og_image and og_image.get("content"):
-                return urljoin(final_url, og_image["content"].strip())
-
-            fallback_images: List[str] = []
-            preferred_selectors = (
-                "#content img",
-                ".content img",
-                ".entry img",
-                ".post img",
-                "article img",
-                "main img",
-                "img",
-            )
-            for selector in preferred_selectors:
-                for img_tag in soup.select(selector):
-                    src = (
-                        img_tag.get("src")
-                        or img_tag.get("data-src")
-                        or img_tag.get("data-original")
-                        or ""
-                    ).strip()
-                    if not src or src.startswith("data:"):
-                        continue
-                    image_url = urljoin(final_url, src)
-                    if image_url not in fallback_images:
-                        fallback_images.append(image_url)
-                    lowered = image_url.lower()
-                    if any(
-                        token in lowered
-                        for token in ("logo", "icon", "avatar", "favicon")
-                    ):
-                        continue
-                    return image_url
-
-            if fallback_images:
-                return fallback_images[0]
         except Exception as e:
             if is_definitely_proxy_error(e):
                 raise ProxyError(str(e)) from e
             logger.warning(f"[状态监控] 获取SXSY真实地址失败: {e}")
-        return None
+            return None
+
+        return self.parse_sxsy_nav_link(html_content)
 
     async def resolve_ssb_monitor_url(
         self, session: aiohttp.ClientSession, force_refresh: bool = False

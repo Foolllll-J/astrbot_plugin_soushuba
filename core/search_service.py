@@ -256,14 +256,7 @@ class SearchService:
         return reason in self.SSB_URL_STALE_LOGIN_REASONS
 
     def _get_search_result_download_tip(self, command: str) -> str:
-        allow_users = self._allow_users
-        is_admin_only = "0" in allow_users
-        tip = f"可继续发送 /{command} 序号 下载对应附件。"
-        if is_admin_only:
-            tip += " 当前下载功能仅管理员可用。"
-        if self._min_group_level > 0:
-            tip += f" 下载需群等级≥{self._min_group_level}级。"
-        return tip
+        return f"可继续发送 /{command} 序号 下载对应附件。"
 
     def _append_search_result_tip(self, reply: str, command: str) -> str:
         tip = self._get_search_result_download_tip(command)
@@ -645,7 +638,6 @@ class SearchService:
             f"✅ 为您找到以下关于 “{keyword}” 的结果：\n\u200b\n"
             + "\n\u200b\n".join(results)
         )
-        reply = self._append_search_result_tip(reply, "ssb")
         return True, reply, items_out, False
 
     async def sxsy_search(
@@ -865,5 +857,4 @@ class SearchService:
             f"✅ 为您找到以下关于 “{keyword}” 的结果：\n\u200b\n"
             + "\n\u200b\n".join(results)
         )
-        reply = self._append_search_result_tip(reply, "sxsy")
         return True, reply, items_out
