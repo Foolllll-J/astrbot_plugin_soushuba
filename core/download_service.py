@@ -18,6 +18,12 @@ import astrbot.api.message_components as Comp
 from astrbot.core.pipeline.context_utils import call_event_hook
 from astrbot.core.star.star_handler import EventType
 
+from .attachment_parser import (
+    extension_from_content_type,
+    extension_from_url,
+    extension_of,
+    parse_post_attachments,
+)
 from .cache import SsbAttachment
 from .url_resolver import UrlResolver
 from .search_service import SearchService
@@ -66,11 +72,12 @@ class SsbDownloadService:
         name = re.sub(r"[\\/:*?\"<>|]+", "_", name)
         return name or "attachment"
 
-    def _is_blocked_attachment(self, name: str) -> bool:
-        if not self.block_attachment_exts:
-            return False
-        match = re.search(r"\.([A-Za-z0-9]{1,8})$", name.strip())
-        return bool(match and match.group(1).lower() in self.block_attachment_exts)
+    def _ensure_extension(self, filename: str, url: str, content_type: str) -> str:
+        """文件名缺后缀时按 Content-Type 或下载地址补全。"""
+        if extension_of(filename):
+            return filename
+        ext = extension_from_content_type(content_type) or extension_from_url(url)
+        return f"{filename}.{ext}" if ext else filename
 
     def _get_user_coin_limit(self) -> int:
         raw = self.download_cfg.get("daily_user_coin_limit", 0)
@@ -667,14 +674,24 @@ console.log(JSON.stringify(captured));
             return match.group(1).lower()
         return None
 
+    # 悬赏帖结构标记，只取帖子本体；裸关键字会命中版块导航而误判
+    BOUNTY_MARKERS = (
+        "<!--悬赏-->",
+        "id=\"bestanswer\"",
+        'class="rusld',  # 悬赏奖励条
+        "fico-reward",  # 悬赏图标
+        ">我来回答<",  # 回答按钮
+    )
+    BOUNTY_BLOCK_TEXT = "该帖子为悬赏帖，请自行前往帖子查看"
+    BOUNTY_HINT_TEXT = "悬赏帖，附件可能为他人回答"
+
     def _is_bounty_post(self, html: str) -> bool:
-        return any(s in html for s in (
-            "<!--悬赏-->",
-            "最佳答案",
-            "class=\"typeoption\"",
-            "id=\"bestanswer\"",
-            "悬赏",
-        ))
+        if not html:
+            return False
+        hit = [s for s in self.BOUNTY_MARKERS if s in html]
+        if hit:
+            logger.debug(f"[悬赏判定] 命中标记: {hit}")
+        return bool(hit)
 
     def _needs_reply_unlock(self, html: str) -> bool:
         return "如果您要查看本帖隐藏内容请" in html
@@ -718,11 +735,10 @@ console.log(JSON.stringify(captured));
             session, html, final_url, post_url
         )
         reason = ""
-        if not attachments:
-            if self._is_bounty_post(html):
-                reason = "该帖子为悬赏帖，请自行前往帖子查看"
-            else:
-                reason = "未解析到附件"
+        if self._is_bounty_post(html):
+            reason = self.BOUNTY_HINT_TEXT if attachments else self.BOUNTY_BLOCK_TEXT
+        elif not attachments:
+            reason = "未解析到附件"
         return attachments, reason
 
     async def _parse_attachments_with_retry(
@@ -757,84 +773,9 @@ console.log(JSON.stringify(captured));
         return []
 
     def _parse_attachments(self, html: str, final_url: str) -> List[SsbAttachment]:
-        soup = BeautifulSoup(html, "lxml")
-        attachments: List[SsbAttachment] = []
-
-        def _pick_better_name(current: str, candidate: str) -> str:
-            def _score(value: str) -> tuple[int, int]:
-                has_extension = int(bool(re.search(r"\.[A-Za-z0-9]{1,8}$", value)))
-                return (has_extension, len(value))
-
-            return candidate if _score(candidate) > _score(current) else current
-
-        ignore_texts = {"购买", "[购买]", "记录", "[记录]"}
-
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            if "attachment" not in href and "aid=" not in href:
-                continue
-            if "mod=attachment" not in href and "attachment.php" not in href:
-                if "mod=misc" not in href or "action=attachpay" not in href:
-                    continue
-
-            name = (
-                a.get_text(strip=True)
-                or a.get("title")
-                or a.get("download")
-                or "attachment"
-            )
-            if name in ignore_texts:
-                continue
-            full_url = urljoin(final_url, href)
-            parsed = urlparse(full_url)
-            query = parse_qs(parsed.query)
-            aid = None
-            if "aid" in query and query["aid"]:
-                aid = str(query["aid"][0])
-
-            att = SsbAttachment(
-                name=name,
-                url=full_url,
-                aid=aid,
-                post_url=final_url,
-            )
-            if "mod=attachment" in href or "attachment.php" in href:
-                att.download_url = full_url
-            if "mod=misc" in href and "action=attachpay" in href:
-                att.pay_url = full_url
-            attachments.append(att)
-
-        deduped: List[SsbAttachment] = []
-        merged: dict[tuple[str, str], SsbAttachment] = {}
-        for item in attachments:
-            key = ("target", item.download_url or item.pay_url or item.url)
-            existing = merged.get(key)
-            if existing:
-                existing.name = _pick_better_name(existing.name, item.name)
-                existing.aid = existing.aid or item.aid
-                existing.pay_url = existing.pay_url or item.pay_url
-                existing.download_url = existing.download_url or item.download_url
-                existing.post_url = existing.post_url or item.post_url
-                continue
-            merged[key] = item
-            deduped.append(item)
-
-        # Filter after dedup: the same attachment may appear under a generic
-        # anchor like "下载附件"; the merged best name carries the extension.
-        blocked_aids = {
-            item.aid
-            for item in deduped
-            if item.aid and self._is_blocked_attachment(item.name)
-        }
-        result: List[SsbAttachment] = []
-        for item in deduped:
-            if self._is_blocked_attachment(item.name) or (
-                item.aid and item.aid in blocked_aids
-            ):
-                logger.debug(f"[SSB 下载] 按后缀过滤附件: {item.name}")
-                continue
-            result.append(item)
-        return result
+        return parse_post_attachments(
+            html, final_url, self.block_attachment_exts, site="SSB"
+        )
 
     def _parse_formhash(self, html: str) -> Optional[str]:
         match = re.search(r'name="formhash"\s+value="([a-f0-9]+)"', html)
@@ -924,134 +865,9 @@ console.log(JSON.stringify(captured));
         return html, final_url
 
     def _parse_sxsy_attachments(self, html: str, final_url: str) -> List[SsbAttachment]:
-        soup = BeautifulSoup(html, "lxml")
-        attachments: List[SsbAttachment] = []
-        ignore_texts = {"购买", "[购买]", "记录", "[记录]"}
-
-        def _pick_better_name(current: str, candidate: str) -> str:
-            def _score(value: str) -> tuple[int, int]:
-                has_extension = int(bool(re.search(r"\.[A-Za-z0-9]{1,8}$", value)))
-                return (has_extension, len(value))
-
-            return candidate if _score(candidate) > _score(current) else current
-
-        for a in soup.find_all("a"):
-            href = str(a.get("href") or "").strip()
-            onclick = str(a.get("onclick") or "").strip()
-            onclick_url = None
-            onclick_match = re.search(r"showWindow\([^,]+,\s*'([^']+)'", onclick)
-            if onclick_match:
-                onclick_url = onclick_match.group(1).strip()
-
-            link_ref = href
-            if (
-                not link_ref or link_ref.startswith(("javascript:", "#"))
-            ) and onclick_url:
-                link_ref = onclick_url
-
-            is_pay_link = "mod=misc" in link_ref and "action=attachpay" in link_ref
-            is_download_link = (
-                "mod=attachment" in link_ref or "attachment.php" in link_ref
-            )
-            if not is_pay_link and not is_download_link:
-                continue
-
-            name = (
-                a.get_text(strip=True)
-                or a.get("title")
-                or a.get("download")
-                or "attachment"
-            )
-            if name in ignore_texts:
-                continue
-
-            full_url = urljoin(final_url, link_ref)
-            query = parse_qs(urlparse(full_url).query)
-            aid = None
-            if query.get("aid"):
-                aid = str(query["aid"][0])
-            anchor_id = str(a.get("id") or "")
-            m = re.search(r"aid(\d+)", anchor_id)
-            if m:
-                aid = m.group(1)
-
-            att = SsbAttachment(
-                name=name,
-                url=full_url,
-                aid=aid,
-                post_url=final_url,
-            )
-            if is_pay_link:
-                att.pay_url = full_url
-            if is_download_link:
-                att.download_url = full_url
-            attachments.append(att)
-
-        deduped: List[SsbAttachment] = []
-        merged: dict[tuple[str, str], SsbAttachment] = {}
-        for item in attachments:
-            key = ("target", item.download_url or item.pay_url or item.url)
-            existing = merged.get(key)
-            if existing:
-                existing.name = _pick_better_name(existing.name, item.name)
-                existing.aid = existing.aid or item.aid
-                existing.pay_url = existing.pay_url or item.pay_url
-                existing.download_url = existing.download_url or item.download_url
-                existing.post_url = existing.post_url or item.post_url
-                continue
-            merged[key] = item
-            deduped.append(item)
-
-        if not deduped and "action=attachpay" in html:
-            for match in re.finditer(
-                r'href=["\']([^"\']*action=attachpay[^"\']*)["\'][^>]*>([^<]+)</a>',
-                html,
-                re.I,
-            ):
-                href = match.group(1).strip()
-                name = match.group(2).strip() or "attachment"
-                if name in ignore_texts:
-                    continue
-                full_url = urljoin(final_url, href)
-                query = parse_qs(urlparse(full_url).query)
-                aid = str(query.get("aid", [None])[0]) if query.get("aid") else None
-                deduped.append(
-                    SsbAttachment(
-                        name=name,
-                        url=full_url,
-                        aid=aid,
-                        post_url=final_url,
-                        pay_url=full_url,
-                    )
-                )
-
-        # Filter after dedup: the same attachment may appear under a generic
-        # anchor like "下载附件"; the merged best name carries the extension.
-        blocked_aids = {
-            item.aid
-            for item in deduped
-            if item.aid and self._is_blocked_attachment(item.name)
-        }
-        filtered: List[SsbAttachment] = []
-        for item in deduped:
-            if self._is_blocked_attachment(item.name) or (
-                item.aid and item.aid in blocked_aids
-            ):
-                logger.debug(f"[SXSY 下载] 按后缀过滤附件: {item.name}")
-                continue
-            filtered.append(item)
-        deduped = filtered
-
-        pay_count = sum(1 for x in deduped if x.pay_url)
-        direct_count = sum(1 for x in deduped if x.download_url)
-        aid_count = sum(1 for x in deduped if x.aid)
-        logger.debug(
-            "[SXSY 下载] 附件样式统计: "
-            f"total={len(deduped)}, pay_links={pay_count}, direct_links={direct_count}, "
-            f"aid_present={aid_count}, html_contains_attachpay={'action=attachpay' in html}, "
-            f"html_contains_attachment={'mod=attachment' in html or 'attachment.php' in html}"
+        return parse_post_attachments(
+            html, final_url, self.block_attachment_exts, site="SXSY"
         )
-        return deduped
 
     async def fetch_sxsy_post_attachments(
         self, session: aiohttp.ClientSession, post_url: str
@@ -1133,9 +949,7 @@ console.log(JSON.stringify(captured));
                 f"has_dsign_literal={'_dsign' in raw_lower}, raw_len={len(html or '')}"
             )
         html = self._decode_sxsy_obfuscated_html(html)
-        if self._is_bounty_post(html):
-            logger.debug("[SXSY 下载] 帖子为悬赏帖")
-            return [], "该帖子为悬赏帖，请自行前往帖子查看"
+        # 悬赏判定只用于「未解析到附件」的原因说明，前置短路会误判带附件的正常帖
         attachments = self._parse_sxsy_attachments(html, final_url)
         if not attachments:
             lowered = html.lower()
@@ -1162,11 +976,10 @@ console.log(JSON.stringify(captured));
             )
         logger.debug(f"[SXSY 下载] 解析到附件数: {len(attachments)}")
         reason = ""
-        if not attachments:
-            if self._is_bounty_post(html):
-                reason = "该帖子为悬赏帖，请自行前往帖子查看"
-            else:
-                reason = "未解析到附件"
+        if self._is_bounty_post(html):
+            reason = self.BOUNTY_HINT_TEXT if attachments else self.BOUNTY_BLOCK_TEXT
+        elif not attachments:
+            reason = "未解析到附件"
         return attachments, reason
 
     async def purchase_sxsy_attachment(
@@ -1421,6 +1234,11 @@ console.log(JSON.stringify(captured));
                     spent_coin,
                     remain_after,
                 )
+
+            final_name = self._ensure_extension(filename, download_url, content_type)
+            if final_name != filename:
+                file_path = os.path.join(self.download_sxsy_dir, f"{ts}_{final_name}")
+                logger.debug(f"[SXSY 下载] 补全文件后缀: {file_path}")
 
             with open(file_path, "wb") as f:
                 async for chunk in resp.content.iter_chunked(1024 * 64):
@@ -1816,6 +1634,11 @@ console.log(JSON.stringify(captured));
             if "text/html" in content_type:
                 html = await self.url_resolver.get_text(resp)
                 return False, "返回HTML页面，可能需要回复或购买附件", None, spent_coin, remain_after
+
+            final_name = self._ensure_extension(filename, download_url, content_type)
+            if final_name != filename:
+                file_path = os.path.join(self.download_dir, f"{ts}_{final_name}")
+                logger.debug(f"[SSB 下载] 补全文件后缀: {file_path}")
 
             with open(file_path, "wb") as f:
                 async for chunk in resp.content.iter_chunked(1024 * 64):

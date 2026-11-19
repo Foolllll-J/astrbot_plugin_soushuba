@@ -13,7 +13,7 @@ from astrbot.api import logger
 
 from .url_resolver import UrlResolver
 from .cache import SsbSearchItem
-from .http_session import ProxyError
+from .http_session import NETWORK_ERRORS, ProxyError
 
 
 class SearchService:
@@ -309,8 +309,6 @@ class SearchService:
             return "❌ 尚香书苑访问超时或网络错误"
         if reason == "search_post_error":
             return "❌ 尚香书苑搜索请求失败，请稍后重试"
-        if reason == "sxsy_connection_error":
-            return "❌ 尚香书苑网站当前无法访问，可能是网址已更换或网络不可达。"
         return "❌ 尚香书苑搜索失败，请稍后重试"
 
     def _classify_sxsy_search_page(self, html: str, final_url: str) -> tuple[str, str]:
@@ -344,16 +342,6 @@ class SearchService:
                 "search_unexpected_page", title=title, final_url=final_url
             ),
         )
-
-    def _should_retry_sxsy_reason(self, reason: str) -> bool:
-        return reason in {
-            "search_page_status",
-            "search_page_missing_formhash",
-            "search_post_status",
-            "search_unexpected_page",
-            "search_network_error",
-            "search_post_error",
-        }
 
     async def _ssb_login(
         self,
@@ -641,19 +629,45 @@ class SearchService:
         return True, reply, items_out, False
 
     async def sxsy_search(
-        self, session: aiohttp.ClientSession, keyword: str
-    ) -> tuple[bool, str, list[SsbSearchItem]]:
+        self,
+        session: aiohttp.ClientSession,
+        keyword: str,
+        nav_session_factory=None,
+        force_refresh: bool = False,
+        max_attempts: int | None = None,
+    ) -> tuple[bool, str, list[SsbSearchItem], bool]:
+        """第 4 个返回值标记本次失败是否疑似网址失效，用于触发清缓存重试。
+
+        网络异常在本地重试用尽后上抛，由调用方决定是否换链路；站点侧失败以元组返回。
+        """
+        total_attempts = max(1, int(max_attempts or self.SXSY_SEARCH_RETRY_ATTEMPTS))
         cookie = (
             ((self.auth_cfg.get("sxsy", {}) or {}).get("cookie", "") or "")
             if self.auth_cfg
             else ""
         )
         if not cookie:
-            return False, "❌ 请先在插件配置中设置尚香书苑 Cookie。", []
+            return False, "❌ 请先在插件配置中设置尚香书苑 Cookie。", [], False
 
         base_url = self.url_resolver.get_sxsy_search_base_url()
         if not base_url:
-            return False, "❌ 请先在插件配置中设置尚香书苑网址后再搜索。", []
+            # 导航解析使用独立会话（通常为代理），与正文链路解耦
+            if nav_session_factory is None:
+                base_url = await self.url_resolver.resolve_sxsy_monitor_url(
+                    session, force_refresh=force_refresh
+                )
+            else:
+                async with nav_session_factory() as nav_session:
+                    base_url = await self.url_resolver.resolve_sxsy_monitor_url(
+                        nav_session, force_refresh=force_refresh
+                    )
+        if not base_url:
+            return (
+                False,
+                "❌ 尚香书苑未配置网址，且导航站未获取到可用地址，请稍后重试。",
+                [],
+                False,
+            )
 
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
@@ -664,7 +678,7 @@ class SearchService:
 
         html = ""
         last_error_message = ""
-        for attempt in range(1, self.SXSY_SEARCH_RETRY_ATTEMPTS + 1):
+        for attempt in range(1, total_attempts + 1):
             formhash = ""
             try:
                 async with session.get(
@@ -678,21 +692,28 @@ class SearchService:
                             final_url=final_url,
                         )
                         logger.warning(
-                            f"[sxsy 搜索] 搜索页状态异常: status={f_resp.status}, url={final_url}, attempt={attempt}/{self.SXSY_SEARCH_RETRY_ATTEMPTS}"
+                            f"[sxsy 搜索] 搜索页状态异常: status={f_resp.status}, url={final_url}, attempt={attempt}/{total_attempts}"
                         )
-                        if (
-                            attempt < self.SXSY_SEARCH_RETRY_ATTEMPTS
-                            and self._should_retry_sxsy_reason("search_page_status")
-                        ):
+                        if attempt < total_attempts:
                             await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                             continue
-                        return False, last_error_message, []
+                        return (
+                            False,
+                            last_error_message,
+                            [],
+                            f_resp.status in (404, 410),
+                        )
                     f_html = await self.url_resolver.get_text(f_resp)
                     formhash = self._extract_formhash(f_html)
                     if not formhash:
-                        health_error = self.url_resolver.check_ssb_page_health(f_html)
+                        health_error = self.url_resolver.check_sxsy_page_health(f_html)
                         if health_error:
-                            return False, f"❌ 尚香书苑搜索异常：{health_error}，请稍后重试。", []
+                            return (
+                                False,
+                                f"❌ 尚香书苑搜索异常：{health_error}，请稍后重试。",
+                                [],
+                                True,
+                            )
                         title = self._extract_page_title(f_html)
                         last_error_message = self._get_sxsy_failure_message(
                             "search_page_missing_formhash",
@@ -700,43 +721,29 @@ class SearchService:
                             final_url=final_url,
                         )
                         logger.warning(
-                            f"[sxsy 搜索] 搜索页未获取到 formhash: title={title or 'N/A'}, url={final_url}, len={len(f_html)}, attempt={attempt}/{self.SXSY_SEARCH_RETRY_ATTEMPTS}"
+                            f"[sxsy 搜索] 搜索页未获取到 formhash: title={title or 'N/A'}, url={final_url}, len={len(f_html)}, attempt={attempt}/{total_attempts}"
                         )
-                        if (
-                            attempt < self.SXSY_SEARCH_RETRY_ATTEMPTS
-                            and self._should_retry_sxsy_reason(
-                                "search_page_missing_formhash"
-                            )
-                        ):
+                        if attempt < total_attempts:
                             await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                             continue
-                        return False, last_error_message, []
+                        return False, last_error_message, [], True
             except ProxyError:
                 raise
-            except aiohttp.ClientConnectorError as e:
+            except NETWORK_ERRORS as e:
                 logger.error(f"[sxsy] 连接异常（获取 formhash）: {e}")
-                last_error_message = self._get_sxsy_failure_message(
-                    "sxsy_connection_error"
-                )
-                if (
-                    attempt < self.SXSY_SEARCH_RETRY_ATTEMPTS
-                    and self._should_retry_sxsy_reason("search_network_error")
-                ):
+                if attempt < total_attempts:
                     await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                     continue
-                return False, last_error_message, []
+                raise
             except Exception as e:
                 logger.error(f"[sxsy] 获取 formhash 异常: {e}")
                 last_error_message = self._get_sxsy_failure_message(
                     "search_network_error"
                 )
-                if (
-                    attempt < self.SXSY_SEARCH_RETRY_ATTEMPTS
-                    and self._should_retry_sxsy_reason("search_network_error")
-                ):
+                if attempt < total_attempts:
                     await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                     continue
-                return False, last_error_message, []
+                return False, last_error_message, [], False
 
             post_data = {
                 "mod": "forum",
@@ -746,7 +753,7 @@ class SearchService:
             }
 
             logger.debug(
-                f"[sxsy 搜索] 尝试 POST 搜索: {post_url} (attempt {attempt}/{self.SXSY_SEARCH_RETRY_ATTEMPTS})"
+                f"[sxsy 搜索] 尝试 POST 搜索: {post_url} (attempt {attempt}/{total_attempts})"
             )
             try:
                 async with session.post(
@@ -760,59 +767,54 @@ class SearchService:
                             final_url=final_url,
                         )
                         logger.warning(
-                            f"[sxsy 搜索] POST 搜索请求状态异常: status={p_resp.status}, url={final_url}, attempt={attempt}/{self.SXSY_SEARCH_RETRY_ATTEMPTS}"
+                            f"[sxsy 搜索] POST 搜索请求状态异常: status={p_resp.status}, url={final_url}, attempt={attempt}/{total_attempts}"
                         )
-                        if (
-                            attempt < self.SXSY_SEARCH_RETRY_ATTEMPTS
-                            and self._should_retry_sxsy_reason("search_post_status")
-                        ):
+                        if attempt < total_attempts:
                             await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                             continue
-                        return False, last_error_message, []
+                        return (
+                            False,
+                            last_error_message,
+                            [],
+                            p_resp.status in (404, 410),
+                        )
                     html = await self.url_resolver.get_text(p_resp)
                     logger.debug(
                         f"[sxsy 搜索] POST 响应 URL: {p_resp.url}, 长度: {len(html)}"
                     )
             except ProxyError:
                 raise
-            except aiohttp.ClientConnectorError as e:
-                logger.error(f"[sxsy 搜索] POST 连接异常: {e}")
-                return (
-                    False,
-                    self._get_sxsy_failure_message("sxsy_connection_error"),
-                    [],
-                )
+            except NETWORK_ERRORS as e:
+                logger.error(f"[sxsy 搜索] POST 网络异常: {e}")
+                if attempt < total_attempts:
+                    await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
+                    continue
+                raise
             except Exception as e:
                 logger.error(f"[sxsy 搜索] POST 请求异常: {e}")
                 last_error_message = self._get_sxsy_failure_message("search_post_error")
-                if (
-                    attempt < self.SXSY_SEARCH_RETRY_ATTEMPTS
-                    and self._should_retry_sxsy_reason("search_post_error")
-                ):
+                if attempt < total_attempts:
                     await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                     continue
-                return False, last_error_message, []
+                return False, last_error_message, [], False
 
             reason, message = self._classify_sxsy_search_page(html, final_url)
             if reason == "cookie_expired":
-                return False, message, []
+                return False, message, [], False
             if reason == "search_captcha":
-                return False, message, []
+                return False, message, [], False
             if reason == "search_unexpected_page":
                 logger.warning(
-                    f"[sxsy 搜索] 返回异常页面: url={final_url}, attempt={attempt}/{self.SXSY_SEARCH_RETRY_ATTEMPTS}"
+                    f"[sxsy 搜索] 返回异常页面: url={final_url}, attempt={attempt}/{total_attempts}"
                 )
-                if (
-                    attempt < self.SXSY_SEARCH_RETRY_ATTEMPTS
-                    and self._should_retry_sxsy_reason("search_unexpected_page")
-                ):
+                if attempt < total_attempts:
                     await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                     continue
-                return False, message, []
+                return False, message, [], True
             break
 
         if "对不起，没有找到匹配结果。" in html or "相关内容 0 个" in html:
-            return False, f"📦 尚香书苑未找到与 “{keyword}” 相关的搜索结果。", []
+            return False, f"📦 尚香书苑未找到与 “{keyword}” 相关的搜索结果。", [], False
 
         soup = BeautifulSoup(html, "lxml")
         items = soup.select("div#threadlist ul li.pbw") or soup.select(
@@ -832,8 +834,9 @@ class SearchService:
                     False,
                     "❌ 尚香书苑 Cookie 已失效或未登录，请更新 CK。",
                     [],
+                    False,
                 )
-            return False, "❌ 无法获取搜索结果，请稍后重试。", []
+            return False, "❌ 无法获取搜索结果，请稍后重试。", [], True
 
         results = []
         items_out: list[SsbSearchItem] = []
@@ -857,4 +860,4 @@ class SearchService:
             f"✅ 为您找到以下关于 “{keyword}” 的结果：\n\u200b\n"
             + "\n\u200b\n".join(results)
         )
-        return True, reply, items_out
+        return True, reply, items_out, False

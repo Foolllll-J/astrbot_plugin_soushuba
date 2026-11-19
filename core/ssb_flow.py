@@ -1,7 +1,7 @@
 import aiohttp
 from astrbot.api import logger
 
-from .cache import UserSearchCache, SsbSearchItem, SsbAttachment
+from .cache import UserSearchCache, ActiveSelectionStore, SsbSearchItem, SsbAttachment
 from .http_session import NETWORK_ERRORS, ProxyError
 from .search_service import SearchService
 from .download_service import SsbDownloadService, SsbShellChallenge
@@ -16,10 +16,12 @@ class SsbFlow:
         target_domains: list[str],
         session_factory,
         direct_session_factory,
+        selections: ActiveSelectionStore,
     ):
         self.search_service = search_service
         self.download_service = download_service
         self.cache = cache
+        self.selections = selections
         self.target_domains = target_domains
         self.session_factory = session_factory
         self.direct_session_factory = direct_session_factory
@@ -137,22 +139,28 @@ class SsbFlow:
         if len(attachments) == 1:
             if not progress_sent[0]:
                 progress_sent[0] = True
-                await self._send_plain_immediately(event, "检测到 1 个附件，开始下载...")
+                head = "检测到 1 个附件"
+                if fail_reason:
+                    head = f"💰 {head}（{fail_reason}）"
+                await self._send_plain_immediately(event, f"{head}，开始下载...")
             download_results = await self._download_and_send(
                 event, session, attachments[0]
             )
             results.extend(download_results)
             return results
 
-        self.cache.set_pending_attachments(user_id, post, attachments)
+        self.selections.set(user_id, "ssb", post, attachments)
         lines = []
         for idx, att in enumerate(attachments, 1):
             lines.append(f"【{idx}】{att.name}")
         tips = "\n".join(lines)
+        head = "检测到多个附件"
+        if fail_reason:
+            head = f"💰 {head}（{fail_reason}）"
         return [
             event.plain_result(
-                "检测到多个附件，请发送 /ssb 序号 下载对应文件，"
-                "或 /ssb 0 下载全部：\n" + tips
+                f"{head}，请发送 /下书 序号 下载对应文件，"
+                "或 /下书 0 下载全部：\n" + tips
             )
         ]
 
@@ -260,7 +268,7 @@ class SsbFlow:
             ok, msg = await self.download_service.ensure_login(session, base_url)
             logger.debug(f"[SSB 登录] {msg}")
             if not ok:
-                self.cache.clear_pending_attachments(user_id)
+                self.selections.clear(user_id)
                 return [event.plain_result(f"❌ {msg}")]
         if index == 0:
             if not progress_sent[0]:
@@ -271,7 +279,7 @@ class SsbFlow:
             for att in attachments:
                 download_results = await self._download_and_send(event, session, att)
                 results.extend(download_results)
-            self.cache.clear_pending_attachments(user_id)
+            self.selections.clear(user_id)
             return results
 
         if index < 1 or index > len(attachments):
@@ -280,7 +288,7 @@ class SsbFlow:
         att = attachments[index - 1]
         download_results = await self._download_and_send(event, session, att)
         results.extend(download_results)
-        self.cache.clear_pending_attachments(user_id)
+        self.selections.clear(user_id)
         return results
 
     async def _handle_attachment_selection(self, event, index: int):
@@ -298,9 +306,12 @@ class SsbFlow:
             )
             return
         user_id = self._get_user_id(event)
-        attachments = self.cache.get_pending_attachments(user_id)
+        selection = self.selections.get(user_id)
+        attachments = selection.attachments if selection else []
         if not attachments:
-            yield event.plain_result("当前没有待选择的附件，请先选择帖子。")
+            yield event.plain_result(
+                "当前没有待选附件：请先用 /sxsy 序号 或 /ssb 序号 选择帖子。"
+            )
             return
 
         progress_sent = [False]
@@ -360,6 +371,11 @@ class SsbFlow:
             event, att.name, file_path, tip
         )
 
+    async def handle_attachment_selection(self, event, index: int):
+        """供 /下书 调用：按序号下载待选附件。"""
+        async for result in self._handle_attachment_selection(event, index):
+            yield result
+
     async def handle(self, event, arg: str | None):
         if not arg:
             link_url = await self._exec_find_ssb_url()
@@ -381,11 +397,6 @@ class SsbFlow:
 
         if self._is_index_arg(arg):
             index = int(arg)
-            pending = self.cache.get_pending_attachments(self._get_user_id(event))
-            if pending:
-                async for result in self._handle_attachment_selection(event, index):
-                    yield result
-                return
             async for result in self._handle_post_selection(event, index):
                 yield result
             return

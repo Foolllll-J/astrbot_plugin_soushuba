@@ -3,7 +3,7 @@ import asyncio
 import aiohttp
 from astrbot.api import logger
 
-from .cache import UserSearchCache, SsbSearchItem, SsbAttachment
+from .cache import UserSearchCache, ActiveSelectionStore, SsbSearchItem, SsbAttachment
 from .http_session import NETWORK_ERRORS
 from .search_service import SearchService
 from .download_service import SsbDownloadService
@@ -17,10 +17,12 @@ class SxsyFlow:
         cache: UserSearchCache,
         session_factory,
         direct_session_factory,
+        selections: ActiveSelectionStore,
     ):
         self.search_service = search_service
         self.download_service = download_service
         self.cache = cache
+        self.selections = selections
         self.session_factory = session_factory
         self.direct_session_factory = direct_session_factory
 
@@ -39,16 +41,60 @@ class SxsyFlow:
     async def _send_plain_immediately(self, event, text: str):
         await event.send(event.plain_result(text))
 
-    async def _exec_sxsy_search(self, keyword: str):
-        try:
-            async with self.direct_session_factory() as session:
-                return await self.search_service.sxsy_search(session, keyword)
-        except NETWORK_ERRORS:
-            if not self._has_proxy():
-                raise
-            logger.warning("[SXSY] 直连搜索失败，回退代理搜索...")
+    async def _search_once(self, keyword: str, use_proxy: bool):
+        """直连时导航解析走代理会话；有代理时直连仅尝试一次。"""
+        if use_proxy:
             async with self.session_factory() as session:
                 return await self.search_service.sxsy_search(session, keyword)
+        attempts = 1 if self._has_proxy() else None
+        async with self.direct_session_factory() as session:
+            return await self.search_service.sxsy_search(
+                session,
+                keyword,
+                nav_session_factory=self.session_factory,
+                max_attempts=attempts,
+            )
+
+    def _search_failure(self):
+        return (
+            False,
+            self.search_service._get_sxsy_failure_message("search_network_error"),
+            [],
+            False,
+        )
+
+    async def _search_after_network_error(self, exc, keyword: str):
+        """直连网络异常：有代理则换代理重试，否则降级为错误文案。"""
+        if not self._has_proxy():
+            logger.error(f"[SXSY] 直连搜索异常: {exc}")
+            return self._search_failure()
+        logger.warning(f"[SXSY] 直连搜索失败({exc})，回退代理搜索...")
+        try:
+            return await self._search_once(keyword, use_proxy=True)
+        except NETWORK_ERRORS as e:
+            logger.error(f"[SXSY] 代理搜索同样失败: {e}")
+            # 网络失败不代表地址失效，保留缓存
+            return self._search_failure()
+
+    async def _exec_sxsy_search(self, keyword: str):
+        """直连优先，网络异常回退代理；网址疑似失效时清缓存重试一次。"""
+        result = self._search_failure()
+        for attempt in range(2):
+            try:
+                result = await self._search_once(keyword, use_proxy=False)
+            except NETWORK_ERRORS as e:
+                result = await self._search_after_network_error(e, keyword)
+            ok, _, _, stale = result
+            if ok or not stale or attempt:
+                break
+            if self.search_service.url_resolver.get_sxsy_search_base_url():
+                # 配置地址唯一，清缓存后仍相同
+                logger.debug("[SXSY] 使用配置地址，跳过清缓存重试")
+                break
+            logger.warning("[SXSY] 搜索疑似网址失效，清空网址缓存后重试...")
+            self.search_service.url_resolver.invalidate_sxsy_url_cache()
+        ok, message, items, _ = result
+        return ok, message, items
 
     async def _handle_search(self, event, keyword: str):
         yield event.plain_result(f"🔍 正在尚香书苑搜索: {keyword}...")
@@ -87,22 +133,28 @@ class SxsyFlow:
         if len(attachments) == 1:
             if not progress_sent[0]:
                 progress_sent[0] = True
-                await self._send_plain_immediately(event, "检测到 1 个附件，开始下载...")
+                head = "检测到 1 个附件"
+                if reason:
+                    head = f"💰 {head}（{reason}）"
+                await self._send_plain_immediately(event, f"{head}，开始下载...")
             download_results = await self._download_and_send(
                 event, session, attachments[0]
             )
             results.extend(download_results)
             return results
 
-        self.cache.set_pending_attachments(user_id, post, attachments)
+        self.selections.set(user_id, "sxsy", post, attachments)
         lines = []
         for idx, att in enumerate(attachments, 1):
             lines.append(f"【{idx}】{att.name}")
         tips = "\n".join(lines)
+        head = "检测到多个附件"
+        if reason:
+            head = f"💰 {head}（{reason}）"
         return [
             event.plain_result(
-                "检测到多个附件，请发送 /sxsy 序号 下载对应文件，"
-                "或 /sxsy 0 下载全部：\n" + tips
+                f"{head}，请发送 /下书 序号 下载对应文件，"
+                "或 /下书 0 下载全部：\n" + tips
             )
         ]
 
@@ -165,7 +217,7 @@ class SxsyFlow:
             for att in attachments:
                 download_results = await self._download_and_send(event, session, att)
                 results.extend(download_results)
-            self.cache.clear_pending_attachments(user_id)
+            self.selections.clear(user_id)
             return results
 
         if index < 1 or index > len(attachments):
@@ -174,7 +226,7 @@ class SxsyFlow:
         att = attachments[index - 1]
         download_results = await self._download_and_send(event, session, att)
         results.extend(download_results)
-        self.cache.clear_pending_attachments(user_id)
+        self.selections.clear(user_id)
         return results
 
     async def _handle_attachment_selection(self, event, index: int):
@@ -192,9 +244,12 @@ class SxsyFlow:
             )
             return
         user_id = self._get_user_id(event)
-        attachments = self.cache.get_pending_attachments(user_id)
+        selection = self.selections.get(user_id)
+        attachments = selection.attachments if selection else []
         if not attachments:
-            yield event.plain_result("当前没有待选择的附件，请先选择帖子。")
+            yield event.plain_result(
+                "当前没有待选附件：请先用 /sxsy 序号 或 /ssb 序号 选择帖子。"
+            )
             return
 
         progress_sent = [False]
@@ -241,6 +296,11 @@ class SxsyFlow:
             event, att.name, file_path, tip
         )
 
+    async def handle_attachment_selection(self, event, index: int):
+        """供 /下书 调用：按序号下载待选附件。"""
+        async for result in self._handle_attachment_selection(event, index):
+            yield result
+
     async def handle(self, event, arg: str):
         arg = arg.strip()
         if self._is_url_arg(arg):
@@ -251,11 +311,6 @@ class SxsyFlow:
 
         if self._is_index_arg(arg):
             index = int(arg)
-            pending = self.cache.get_pending_attachments(self._get_user_id(event))
-            if pending:
-                async for result in self._handle_attachment_selection(event, index):
-                    yield result
-                return
             async for result in self._handle_post_selection(event, index):
                 yield result
             return

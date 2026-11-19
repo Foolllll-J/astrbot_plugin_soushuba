@@ -100,7 +100,9 @@ class SiteMonitorService:
                 session, force_refresh=force_refresh
             )
         if site_key == "sxsy":
-            return await self.url_resolver.resolve_sxsy_monitor_url(session)
+            return await self.url_resolver.resolve_sxsy_monitor_url(
+                session, force_refresh=force_refresh
+            )
         return None
 
     async def _probe_with_direct_fallback(

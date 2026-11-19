@@ -14,6 +14,8 @@ from .http_session import (
 )
 
 
+_SXSY_NAV_URL = "https://sxsy.org/"
+
 # 发布页把最新地址写在 JS 的 CONFIG 里
 _SXSY_NAV_SITE_RE = re.compile(r"""websiteUrl\s*[:=]\s*["'](https?://[^"']+)["']""", re.I)
 _SXSY_NAV_DOMAIN_RE = re.compile(r"""latestDomain\s*[:=]\s*["']([^"']+)["']""", re.I)
@@ -29,9 +31,26 @@ class UrlResolver:
         self.target_domains = target_domains
         self._ssb_url_cache: str | None = None
         self._ssb_url_lock = asyncio.Lock()
+        self._sxsy_url_cache: str | None = None
+        self._sxsy_url_lock = asyncio.Lock()
 
     def invalidate_ssb_url_cache(self):
         self._ssb_url_cache = None
+
+    def invalidate_sxsy_url_cache(self):
+        self._sxsy_url_cache = None
+
+    def remember_sxsy_url(self, url: str) -> Optional[str]:
+        """写入外部解析到的地址，供后续搜索复用。"""
+        if not url:
+            return None
+        normalized = self.normalize_base_url(str(url).strip())
+        if not normalized or normalized == self.normalize_base_url(_SXSY_NAV_URL):
+            return None
+        if normalized != self._sxsy_url_cache:
+            logger.debug(f"[SXSY 网址缓存] 更新: {self._sxsy_url_cache} -> {normalized}")
+        self._sxsy_url_cache = normalized
+        return normalized
 
     def normalize_base_url(self, url: str) -> str:
         parsed = urlparse(url)
@@ -140,7 +159,7 @@ class UrlResolver:
     async def extract_sxsy_nav_link(
         self,
         session: aiohttp.ClientSession,
-        nav_url: str = "https://sxsy.org/",
+        nav_url: str = _SXSY_NAV_URL,
     ) -> Optional[str]:
         try:
             async with session.get(
@@ -156,7 +175,7 @@ class UrlResolver:
         except Exception as e:
             if is_definitely_proxy_error(e):
                 raise ProxyError(str(e)) from e
-            logger.warning(f"[状态监控] 获取SXSY真实地址失败: {e}")
+            logger.warning(f"[SXSY 网址解析] 获取导航站页面失败: {e}")
             return None
 
         return self.parse_sxsy_nav_link(html_content)
@@ -186,14 +205,38 @@ class UrlResolver:
             return None
 
     async def resolve_sxsy_monitor_url(
-        self, session: aiohttp.ClientSession
+        self, session: aiohttp.ClientSession, force_refresh: bool = False
     ) -> Optional[str]:
+        # 配置优先：用户填的地址可能不是导航站发布的那条
         configured_base_url = self.get_sxsy_search_base_url()
         if configured_base_url:
             return configured_base_url
-
-        logger.warning("[状态监控] 未配置 sxsy_url，无法检测SXSY状态")
-        return None
+        if not force_refresh and self._sxsy_url_cache:
+            return self._sxsy_url_cache
+        async with self._sxsy_url_lock:
+            if not force_refresh and self._sxsy_url_cache:
+                return self._sxsy_url_cache
+            nav_url = await self.extract_sxsy_nav_link(session)
+            if nav_url:
+                url = self.normalize_base_url(nav_url)
+                # 导航站本身不是论坛，不能作为搜索目标
+                if url == self.normalize_base_url(_SXSY_NAV_URL):
+                    logger.warning(f"[SXSY 网址解析] 忽略导航站自身链接: {url}")
+                    return None
+                if url != self._sxsy_url_cache:
+                    logger.debug(
+                        f"[SXSY 网址缓存] 更新: {self._sxsy_url_cache} -> {url}"
+                    )
+                self._sxsy_url_cache = url
+                return url
+            # 导航站暂时不可用时沿用上次结果，否则搜索会直接失败
+            if self._sxsy_url_cache:
+                logger.warning(
+                    f"[SXSY 网址解析] 导航站未解析到地址，沿用缓存: {self._sxsy_url_cache}"
+                )
+                return self._sxsy_url_cache
+            logger.warning("[状态监控] 未配置 sxsy_url 且导航站未解析到地址")
+            return None
 
     def check_ssb_page_health(self, html: str) -> Optional[str]:
         content = html.lower()

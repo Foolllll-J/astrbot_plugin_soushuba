@@ -20,7 +20,7 @@ from .core.http_session import (
 from .core.ssb_flow import SsbFlow
 from .core.sxsy_flow import SxsyFlow
 from .core.site_monitor import SiteMonitorService
-from .core.cache import UserSearchCache
+from .core.cache import UserSearchCache, ActiveSelectionStore
 
 
 class SoushuBaLinkExtractorPlugin(Star):
@@ -67,6 +67,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             self.url_resolver,
         )
         self.ssb_cache = UserSearchCache()
+        self.selections = ActiveSelectionStore()
         self.ssb_download = SsbDownloadService(
             self.headers,
             self.data_dir,
@@ -90,6 +91,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             self.target_domains,
             self.session_factory,
             self.direct_session_factory,
+            self.selections,
         )
         self.sxsy_cache = UserSearchCache()
         self.sxsy_flow = SxsyFlow(
@@ -98,6 +100,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             self.sxsy_cache,
             self.session_factory,
             self.direct_session_factory,
+            self.selections,
         )
         self.site_monitor = SiteMonitorService(
             url_resolver=self.url_resolver,
@@ -120,9 +123,6 @@ class SoushuBaLinkExtractorPlugin(Star):
             f"SXSY订阅: {self.site_monitor.get_subscriber_count('sxsy')}"
         )
 
-    def _normalize_base_url(self, url: str) -> str:
-        return self.url_resolver.normalize_base_url(url)
-
     def _get_sxsy_search_base_url(self) -> Optional[str]:
         return self.url_resolver.get_sxsy_search_base_url()
 
@@ -135,11 +135,6 @@ class SoushuBaLinkExtractorPlugin(Star):
 
     async def _get_text(self, response: aiohttp.ClientResponse) -> str:
         return await self.url_resolver.get_text(response)
-
-    async def _extract_link_from_url(
-        self, session: aiohttp.ClientSession, url: str
-    ) -> Optional[str]:
-        return await self.url_resolver.extract_link_from_url(session, url)
 
     @filter.command("ssb", alias={"搜书吧"})
     async def ssb_command(self, event: AstrMessageEvent):
@@ -168,6 +163,8 @@ class SoushuBaLinkExtractorPlugin(Star):
                 logger.error(f"[获取sxsy导航链接] 错误: {e}")
                 nav_link = None
             if nav_link:
+                # 回写缓存供搜索复用
+                self.url_resolver.remember_sxsy_url(nav_link)
                 yield event.plain_result(f"🌸 成功获取尚香书苑最新网址：\n{nav_link}")
                 return
             failure_message = "❌ 抱歉，尚香书苑导航站目前无法访问或未找到最新网址。"
@@ -187,6 +184,35 @@ class SoushuBaLinkExtractorPlugin(Star):
             yield event.plain_result(f"代理连接异常，请检查代理配置: {e}")
         except Exception as e:
             logger.error(f"sxsy 处理出错: {e}")
+            yield event.plain_result(f"❌ 处理过程中发生错误: {str(e)}，请稍后重试。")
+
+    @filter.command("下书", alias={"下载附件"})
+    async def xiazai_command(self, event: AstrMessageEvent):
+        """下载最近一次列出的待选附件"""
+        args = event.message_str.strip().split(maxsplit=1)
+        arg = args[1].strip() if len(args) > 1 else ""
+        user_id = str(event.get_sender_id())
+
+        if not arg.isdigit():
+            yield event.plain_result("用法：/下书 序号 下载对应附件，/下书 0 下载全部。")
+            return
+
+        selection = self.selections.get(user_id)
+        if not selection or not selection.attachments:
+            yield event.plain_result(
+                "当前没有待选附件：请先用 /sxsy 序号 或 /ssb 序号 选择帖子。"
+            )
+            return
+
+        flow = self.sxsy_flow if selection.site_key == "sxsy" else self.ssb_flow
+        index = int(arg)
+        try:
+            async for result in flow.handle_attachment_selection(event, index):
+                yield result
+        except ProxyError as e:
+            yield event.plain_result(f"代理连接异常，请检查代理配置: {e}")
+        except Exception as e:
+            logger.error(f"下书 处理出错: {e}")
             yield event.plain_result(f"❌ 处理过程中发生错误: {str(e)}，请稍后重试。")
 
     async def _handle_monitor_command(

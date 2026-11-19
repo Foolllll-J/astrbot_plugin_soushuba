@@ -27,14 +27,6 @@ def is_definitely_proxy_error(exc: BaseException) -> bool:
     )
 
 
-def is_possibly_proxy_error(exc: BaseException) -> bool:
-    return isinstance(exc, aiohttp.ClientConnectionError)
-
-
-def is_proxy_configured(plugin_config: dict | None) -> bool:
-    return bool(str((plugin_config or {}).get("proxy_url", "") or "").strip())
-
-
 class ProxyClientSession:
     """Light wrapper that injects a default proxy into all requests."""
 
