@@ -10,6 +10,7 @@ from astrbot.api import logger
 from .http_session import (
     NETWORK_ERRORS,
     ProxyError,
+    describe_error,
     is_definitely_proxy_error,
     run_with_fallback,
 )
@@ -137,7 +138,7 @@ class UrlResolver:
                 e, (aiohttp.ClientConnectionError, asyncio.TimeoutError)
             ):
                 raise
-            logger.error(f"访问 {url} 失败: {e}")
+            logger.error(f"访问 {url} 失败: {describe_error(e)}")
         return None
 
     def parse_sxsy_nav_link(self, html: str) -> Optional[str]:
@@ -177,8 +178,10 @@ class UrlResolver:
                 html_content = await self.get_text(response)
         except Exception as e:
             if is_definitely_proxy_error(e):
-                raise ProxyError(str(e)) from e
-            logger.warning(f"[SXSY 网址解析] 获取导航站页面失败: {e}")
+                raise ProxyError(describe_error(e)) from e
+            logger.warning(
+                f"[SXSY 网址解析] 获取导航站页面失败: {describe_error(e)}"
+            )
             return None
 
         return self.parse_sxsy_nav_link(html_content)
@@ -275,7 +278,7 @@ class UrlResolver:
                 log_label=f"[{site_key.upper()} 导航站] ",
             )
         except (ProxyError, *NETWORK_ERRORS) as e:
-            reason = str(e) or type(e).__name__
+            reason = describe_error(e)
             logger.warning(f"[{site_key.upper()} 导航站] 代理与直连均不可用: {reason}")
             return None
 
@@ -352,10 +355,10 @@ class UrlResolver:
             raise asyncio.TimeoutError("登录页请求超时") from None
         except Exception as e:
             if is_definitely_proxy_error(e):
-                raise ProxyError(str(e)) from e
+                raise ProxyError(describe_error(e)) from e
             if isinstance(e, NETWORK_ERRORS):
                 raise
-            return False, str(e)
+            return False, describe_error(e)
 
     async def probe_site_access(
         self,
@@ -410,7 +413,7 @@ class UrlResolver:
             raise
         except Exception as e:
             if is_definitely_proxy_error(e):
-                raise ProxyError(str(e)) from e
+                raise ProxyError(describe_error(e)) from e
             if isinstance(e, NETWORK_ERRORS):
                 raise
-            return False, str(e), self.normalize_base_url(url)
+            return False, describe_error(e), self.normalize_base_url(url)

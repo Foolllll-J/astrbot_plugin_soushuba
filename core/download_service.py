@@ -25,6 +25,7 @@ from .attachment_parser import (
     parse_post_attachments,
 )
 from .cache import SsbAttachment
+from .http_session import describe_error
 from .url_resolver import UrlResolver
 from .search_service import SearchService
 
@@ -1476,7 +1477,7 @@ console.log(JSON.stringify(captured));
                 )
                 return None
         except Exception as e:
-            logger.warning(f"[SSB 下载] 免积分直链尝试异常: {e}")
+            logger.warning(f"[SSB 下载] 免积分直链尝试异常: {describe_error(e)}")
             return None
 
     def _extract_download_url(
@@ -1502,7 +1503,10 @@ console.log(JSON.stringify(captured));
         return None
 
     async def ensure_login(
-        self, session: aiohttp.ClientSession, base_url: str
+        self,
+        session: aiohttp.ClientSession,
+        base_url: str,
+        max_attempts: int | None = None,
     ) -> tuple[bool, str]:
         ssb_auth = self.auth_cfg.get("ssb", "")
         if not ssb_auth or "&" not in ssb_auth:
@@ -1531,10 +1535,12 @@ console.log(JSON.stringify(captured));
         except SsbShellChallenge:
             raise
         except Exception as e:
-            logger.warning(f"[SSB 下载] Cookie 验证异常: {e}")
+            logger.warning(f"[SSB 下载] Cookie 验证异常: {describe_error(e)}")
 
         logger.debug(f"[SSB 下载] Cookie 失效或未登录，尝试登录: {username}")
-        if await self.search_service._ssb_login(session, base_url, username, password):
+        if await self.search_service._ssb_login(
+            session, base_url, username, password, max_attempts=max_attempts
+        ):
             return True, "登录成功"
         return False, "登录失败，请检查账密配置。"
 
@@ -1668,7 +1674,7 @@ console.log(JSON.stringify(captured));
                 os.remove(file_path)
                 logger.debug(f"[SSB 下载] 已清理文件: {file_path}")
         except Exception as e:
-            logger.warning(f"[SSB 下载] 清理文件失败: {e}")
+            logger.warning(f"[SSB 下载] 清理文件失败: {describe_error(e)}")
 
     async def _send_chain_with_hooks(self, event, chain: list):
         previous_result = event.get_result()
@@ -1736,7 +1742,7 @@ console.log(JSON.stringify(captured));
             logger.debug(f"[发送] 已自动打包 ZIP: {zip_path}")
             return zip_path
         except Exception as e:
-            logger.warning(f"[发送] 自动打包 ZIP 失败: {e}")
+            logger.warning(f"[发送] 自动打包 ZIP 失败: {describe_error(e)}")
             try:
                 if os.path.exists(zip_path):
                     os.remove(zip_path)
@@ -1803,7 +1809,7 @@ console.log(JSON.stringify(captured));
                     return []
                 except Exception:
                     return [event.plain_result(fallback)]
-            return [event.plain_result(f"❌ {att_name} 发送失败：{err}")]
+            return [event.plain_result(f"❌ {att_name} 发送失败：{describe_error(err)}")]
         self._schedule_cleanup(file_path)
         return []
 

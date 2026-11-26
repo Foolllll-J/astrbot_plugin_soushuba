@@ -2,7 +2,7 @@ import aiohttp
 from astrbot.api import logger
 
 from .cache import UserSearchCache, ActiveSelectionStore, SsbSearchItem, SsbAttachment
-from .http_session import NETWORK_ERRORS, run_with_fallback
+from .http_session import NETWORK_ERRORS, run_with_fallback, describe_error
 from .search_service import SearchService
 from .download_service import SsbDownloadService, SsbShellChallenge
 
@@ -30,6 +30,10 @@ class SsbFlow:
     def _has_proxy(self) -> bool:
         return bool(getattr(self.session_factory, "proxy_url", "") or "")
 
+    def _login_attempts(self):
+        """有代理时链路本身有兜底，登录阶段不再本地重试，避免重复等待。"""
+        return 1 if self._has_proxy() else None
+
     def _is_index_arg(self, arg: str) -> bool:
         return arg.isdigit()
 
@@ -50,20 +54,19 @@ class SsbFlow:
             try:
                 ok, message, items, stale = await run_with_fallback(
                     lambda session: self.search_service.ssb_search(
-                        session, keyword, base_url
+                        session,
+                        keyword,
+                        base_url,
+                        max_attempts=self._login_attempts(),
                     ),
                     self.direct_session_factory,
                     self.session_factory if self._has_proxy() else None,
                     log_label="[SSB 搜索] ",
                 )
             except NETWORK_ERRORS as e:
-                if attempt == 0:
-                    logger.warning(
-                        f"[SSB] 请求失败({e})，可能网址已变更，尝试刷新缓存..."
-                    )
-                    self.search_service.url_resolver.invalidate_ssb_url_cache()
-                    continue
-                raise
+                # 网络层失败与网址无关，清缓存重走只会让站点卡死时耗时翻倍
+                logger.error(f"[SSB] 搜索网络异常: {describe_error(e)}")
+                return False, SearchService.SSB_SEARCH_NETWORK_ERROR_MESSAGE, []
             if ok or not stale or attempt:
                 return ok, message, items
             logger.warning("[SSB] 登录/搜索页异常疑似网址变更，刷新缓存后重试...")
@@ -82,7 +85,9 @@ class SsbFlow:
         """Run post-selection logic with a given session. Returns list of results."""
         results = []
         base_url = self.download_service.url_resolver.normalize_base_url(post.link)
-        ok, msg = await self.download_service.ensure_login(session, base_url)
+        ok, msg = await self.download_service.ensure_login(
+            session, base_url, max_attempts=self._login_attempts()
+        )
         logger.debug(f"[SSB 登录] {msg}")
         if not ok:
             return [event.plain_result(f"❌ {msg}")]
@@ -209,7 +214,9 @@ class SsbFlow:
             base_url = self.download_service.url_resolver.normalize_base_url(
                 attachments[0].post_url or attachments[0].url
             )
-            ok, msg = await self.download_service.ensure_login(session, base_url)
+            ok, msg = await self.download_service.ensure_login(
+                session, base_url, max_attempts=self._login_attempts()
+            )
             logger.debug(f"[SSB 登录] {msg}")
             if not ok:
                 self.selections.clear(user_id)

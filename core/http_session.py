@@ -85,6 +85,11 @@ def build_direct_session_factory() -> Callable[..., aiohttp.ClientSession]:
 T = TypeVar("T")
 
 
+def describe_error(exc: BaseException) -> str:
+    """异常描述。空消息异常（如 TimeoutError）退回类型名，避免日志与文案出现空值。"""
+    return str(exc) or type(exc).__name__
+
+
 def is_fallback_error(exc: BaseException) -> bool:
     return isinstance(exc, (ProxyError, *NETWORK_ERRORS)) or is_definitely_proxy_error(
         exc
@@ -109,7 +114,7 @@ async def run_with_fallback(
             raise
         if not (is_fallback_error(exc) or isinstance(exc, extra_errors)):
             raise
-        reason = str(exc) or type(exc).__name__
+        reason = describe_error(exc)
         logger.warning(f"{log_label}主链路失败({reason})，回退备用链路…")
     else:
         if secondary_factory is None or retry_if is None or not retry_if(result):

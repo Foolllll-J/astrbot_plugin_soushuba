@@ -15,6 +15,7 @@ from .core.download_service import SsbDownloadService
 from .core.http_session import (
     build_session_factory,
     build_direct_session_factory,
+    describe_error,
     ProxyError,
 )
 from .core.ssb_flow import SsbFlow
@@ -145,7 +146,12 @@ class SoushuBaLinkExtractorPlugin(Star):
             async for result in self.ssb_flow.handle(event, arg):
                 yield result
         except ProxyError as e:
-            yield event.plain_result(f"❌ 代理连接异常，请检查代理配置: {e}")
+            yield event.plain_result(
+                f"❌ 代理连接异常，请检查代理配置: {describe_error(e)}"
+            )
+        except Exception as e:
+            logger.error(f"ssb 处理出错: {describe_error(e)}", exc_info=True)
+            yield event.plain_result("❌ 处理过程中发生错误，请稍后重试。")
 
     @filter.command("sxsy", alias={"尚香书苑"})
     async def sxsy_command(self, event: AstrMessageEvent):
@@ -160,7 +166,7 @@ class SoushuBaLinkExtractorPlugin(Star):
                 async with aiohttp.ClientSession() as session:
                     nav_link = await self._extract_sxsy_nav_link(session)
             except Exception as e:
-                logger.error(f"[获取sxsy导航链接] 错误: {e}")
+                logger.error(f"[获取sxsy导航链接] 错误: {describe_error(e)}")
                 nav_link = None
             if nav_link:
                 # 回写缓存供搜索复用
@@ -181,10 +187,12 @@ class SoushuBaLinkExtractorPlugin(Star):
             async for result in self.sxsy_flow.handle(event, arg):
                 yield result
         except ProxyError as e:
-            yield event.plain_result(f"❌ 代理连接异常，请检查代理配置: {e}")
+            yield event.plain_result(
+                f"❌ 代理连接异常，请检查代理配置: {describe_error(e)}"
+            )
         except Exception as e:
-            logger.error(f"sxsy 处理出错: {e}")
-            yield event.plain_result(f"❌ 处理过程中发生错误: {str(e)}，请稍后重试。")
+            logger.error(f"sxsy 处理出错: {describe_error(e)}", exc_info=True)
+            yield event.plain_result("❌ 处理过程中发生错误，请稍后重试。")
 
     @filter.command("下书", alias={"下载附件"})
     async def xiazai_command(self, event: AstrMessageEvent):
@@ -210,10 +218,12 @@ class SoushuBaLinkExtractorPlugin(Star):
             async for result in flow.handle_attachment_selection(event, index):
                 yield result
         except ProxyError as e:
-            yield event.plain_result(f"❌ 代理连接异常，请检查代理配置: {e}")
+            yield event.plain_result(
+                f"❌ 代理连接异常，请检查代理配置: {describe_error(e)}"
+            )
         except Exception as e:
-            logger.error(f"下书 处理出错: {e}")
-            yield event.plain_result(f"❌ 处理过程中发生错误: {str(e)}，请稍后重试。")
+            logger.error(f"下书 处理出错: {describe_error(e)}", exc_info=True)
+            yield event.plain_result("❌ 处理过程中发生错误，请稍后重试。")
 
     async def _handle_monitor_command(
         self,

@@ -4,7 +4,7 @@ import aiohttp
 from astrbot.api import logger
 
 from .cache import UserSearchCache, ActiveSelectionStore, SsbSearchItem, SsbAttachment
-from .http_session import NETWORK_ERRORS, run_with_fallback
+from .http_session import NETWORK_ERRORS, run_with_fallback, describe_error
 from .search_service import SearchService
 from .download_service import SsbDownloadService
 
@@ -64,13 +64,13 @@ class SxsyFlow:
     async def _search_after_network_error(self, exc, keyword: str, base_url: str):
         """直连网络异常：有代理则换代理重试，否则降级为错误文案。"""
         if not self._has_proxy():
-            logger.error(f"[SXSY] 直连搜索异常: {exc}")
+            logger.error(f"[SXSY] 直连搜索异常: {describe_error(exc)}")
             return self._search_failure()
-        logger.warning(f"[SXSY] 直连搜索失败({exc})，回退代理搜索...")
+        logger.warning(f"[SXSY] 直连搜索失败({describe_error(exc)})，回退代理搜索...")
         try:
             return await self._search_body(keyword, base_url, use_proxy=True)
         except NETWORK_ERRORS as e:
-            logger.error(f"[SXSY] 代理搜索同样失败: {e}")
+            logger.error(f"[SXSY] 代理搜索同样失败: {describe_error(e)}")
             # 网络失败不代表地址失效，保留缓存
             return self._search_failure()
 

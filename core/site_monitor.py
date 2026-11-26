@@ -5,7 +5,12 @@ from typing import Dict, List, Optional, Callable, Awaitable
 from astrbot.api import logger
 from astrbot.api.event import MessageEventResult
 
-from .http_session import NETWORK_ERRORS, ProxyError, run_with_fallback
+from .http_session import (
+    NETWORK_ERRORS,
+    ProxyError,
+    describe_error,
+    run_with_fallback,
+)
 from .url_resolver import UrlResolver
 
 
@@ -170,7 +175,9 @@ class SiteMonitorService:
                 if not sent:
                     logger.warning(f"[状态监控] 发送失败，未找到会话平台: {session}")
             except Exception as e:
-                logger.error(f"[状态监控] 向会话 {session} 发送通知失败: {e}")
+                logger.error(
+                    f"[状态监控] 向会话 {session} 发送通知失败: {describe_error(e)}"
+                )
 
     async def _confirm_failure_with_recheck(
         self,
@@ -306,7 +313,7 @@ class SiteMonitorService:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"[状态监控] 轮询异常: {e}")
+                logger.error(f"[状态监控] 轮询异常: {describe_error(e)}")
 
             try:
                 await asyncio.wait_for(

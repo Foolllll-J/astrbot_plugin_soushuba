@@ -13,11 +13,12 @@ from astrbot.api import logger
 
 from .url_resolver import UrlResolver
 from .cache import SsbSearchItem
-from .http_session import NETWORK_ERRORS, ProxyError
+from .http_session import NETWORK_ERRORS, ProxyError, describe_error
 
 
 class SearchService:
     SSB_URL_NOT_FOUND_MESSAGE = "❌ 无法获取搜书吧最新网址，请稍后再试。"
+    SSB_SEARCH_NETWORK_ERROR_MESSAGE = "❌ 搜书吧搜索超时或网络错误，请稍后重试"
     SXSY_URL_NOT_FOUND_MESSAGE = "❌ 尚香书苑未配置网址，且导航站未获取到可用地址，请稍后重试。"
     SSB_LOGIN_RETRY_ATTEMPTS = 2
     SSB_LOGIN_RETRY_DELAY = 1.0
@@ -131,7 +132,7 @@ class SearchService:
                     data = all_cookies.get(username, {})
                     return data.get("cookies", {})
             except Exception as e:
-                logger.error(f"加载 SSB Cookie 失败: {e}")
+                logger.error(f"加载 SSB Cookie 失败: {describe_error(e)}")
         return {}
 
     def _save_ssb_cookies(self, username: str, cookies: dict):
@@ -151,7 +152,7 @@ class SearchService:
                 json.dump(all_cookies, f, ensure_ascii=False, indent=2)
             logger.debug(f"[SSB] 账号 {username} 的 Cookie 已保存")
         except Exception as e:
-            logger.error(f"保存 SSB Cookie 失败: {e}")
+            logger.error(f"保存 SSB Cookie 失败: {describe_error(e)}")
 
     def _extract_formhash(self, html: str) -> str:
         match = re.search(r'name=["\']formhash["\']\s+value=["\']([a-f0-9]+)', html)
@@ -350,12 +351,15 @@ class SearchService:
         base_url: str,
         username: str,
         password: str,
+        max_attempts: int | None = None,
     ) -> tuple[bool, str, str]:
         """参考 ssb.py 的登录逻辑。
 
         返回 (成功与否, 提示文案, 失败原因码)。原因码随本次调用返回，
         调用方不得依赖共享字段（SearchService 被搜索与下载并发共用）。
+        max_attempts 用于限制本地重试次数，调用方有备用链路时可传 1。
         """
+        total_attempts = max(1, int(max_attempts or self.SSB_LOGIN_RETRY_ATTEMPTS))
         try:
             login_url = urljoin(base_url, "member.php?mod=logging&action=login")
             login_post_url = urljoin(
@@ -364,9 +368,9 @@ class SearchService:
             )
             check_url = urljoin(base_url, "home.php?mod=spacecp")
 
-            for attempt in range(1, self.SSB_LOGIN_RETRY_ATTEMPTS + 1):
+            for attempt in range(1, total_attempts + 1):
                 logger.debug(
-                    f"[SSB 登录] 开始登录流程: {username} @ {base_url} (attempt {attempt}/{self.SSB_LOGIN_RETRY_ATTEMPTS})"
+                    f"[SSB 登录] 开始登录流程: {username} @ {base_url} (attempt {attempt}/{total_attempts})"
                 )
                 async with session.get(
                     login_url, headers=self.headers, timeout=15, ssl=False
@@ -381,7 +385,7 @@ class SearchService:
                             f"[SSB 登录] 登录页状态异常: status={resp.status}, url={final_url}"
                         )
                         if (
-                            attempt < self.SSB_LOGIN_RETRY_ATTEMPTS
+                            attempt < total_attempts
                             and self._should_retry_ssb_login_reason("login_page_status")
                         ):
                             await asyncio.sleep(self.SSB_LOGIN_RETRY_DELAY)
@@ -407,7 +411,7 @@ class SearchService:
                             f"[SSB 登录] 登录页未获取到 formhash: title={title or 'N/A'}, url={final_url}, len={len(html)}"
                         )
                         if (
-                            attempt < self.SSB_LOGIN_RETRY_ATTEMPTS
+                            attempt < total_attempts
                             and self._should_retry_ssb_login_reason(
                                 "login_page_missing_formhash"
                             )
@@ -453,7 +457,7 @@ class SearchService:
                         f"[SSB 登录] 登录验证失败: reason={reason}, url={final_url}, username_found={username in html}"
                     )
                     if (
-                        attempt < self.SSB_LOGIN_RETRY_ATTEMPTS
+                        attempt < total_attempts
                         and self._should_retry_ssb_login_reason(reason)
                     ):
                         await asyncio.sleep(self.SSB_LOGIN_RETRY_DELAY)
@@ -462,14 +466,14 @@ class SearchService:
         except ProxyError:
             raise
         except aiohttp.ClientConnectorError as e:
-            logger.error(f"[SSB 登录] 连接异常: {e}")
+            logger.error(f"[SSB 登录] 连接异常: {describe_error(e)}")
             return (
                 False,
                 self._get_ssb_login_failure_message("login_connection_error"),
                 "login_connection_error",
             )
         except Exception as e:
-            logger.error(f"[SSB 登录] 异常: {e}")
+            logger.error(f"[SSB 登录] 异常: {describe_error(e)}")
         return False, "搜书吧登录时发生异常，请稍后重试。", "login_exception"
 
     async def resolve_nav_url(
@@ -491,8 +495,12 @@ class SearchService:
         session: aiohttp.ClientSession,
         keyword: str,
         base_url: str,
+        max_attempts: int | None = None,
     ) -> tuple[bool, str, list[SsbSearchItem], bool]:
-        """搜索。第四个返回值为本次失败是否疑似旧网址失效，可触发刷新重试。"""
+        """搜索。第四个返回值为本次失败是否疑似旧网址失效，可触发刷新重试。
+
+        max_attempts 限制登录阶段本地重试次数，调用方有备用链路时可传 1。
+        """
         ssb_auth = self.auth_cfg.get("ssb", "")
         if not ssb_auth or "&" not in ssb_auth:
             return False, "❌ 请先在插件配置中设置 ssb_auth (格式: 账号&密码)。", [], False
@@ -523,16 +531,16 @@ class SearchService:
                     is_logged_in = True
                     logger.debug(f"[SSB 搜索] Cookie 验证有效: {username}")
         except Exception as e:
-            logger.warning(f"[SSB 搜索] Cookie 验证异常: {e}")
+            logger.warning(f"[SSB 搜索] Cookie 验证异常: {describe_error(e)}")
 
         if not is_logged_in:
             logger.debug(f"[SSB 搜索] Cookie 失效或未登录，尝试登录: {username}")
             login_ok, login_message, login_reason = await self._ssb_login(
-                session, base_url, username, password
+                session, base_url, username, password, max_attempts=max_attempts
             )
             if not login_ok:
                 url_stale = self.is_ssb_url_stale_login_reason(login_reason)
-                return False, f" {login_message}", [], url_stale
+                return False, f"❌ {login_message}", [], url_stale
 
         search_url = urljoin(base_url, "search.php?mod=forum")
 
@@ -715,13 +723,13 @@ class SearchService:
             except ProxyError:
                 raise
             except NETWORK_ERRORS as e:
-                logger.error(f"[sxsy] 连接异常（获取 formhash）: {e}")
+                logger.error(f"[sxsy] 连接异常（获取 formhash）: {describe_error(e)}")
                 if attempt < total_attempts:
                     await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                     continue
                 raise
             except Exception as e:
-                logger.error(f"[sxsy] 获取 formhash 异常: {e}")
+                logger.error(f"[sxsy] 获取 formhash 异常: {describe_error(e)}")
                 last_error_message = self._get_sxsy_failure_message(
                     "search_network_error"
                 )
@@ -770,13 +778,13 @@ class SearchService:
             except ProxyError:
                 raise
             except NETWORK_ERRORS as e:
-                logger.error(f"[sxsy 搜索] POST 网络异常: {e}")
+                logger.error(f"[sxsy 搜索] POST 网络异常: {describe_error(e)}")
                 if attempt < total_attempts:
                     await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
                     continue
                 raise
             except Exception as e:
-                logger.error(f"[sxsy 搜索] POST 请求异常: {e}")
+                logger.error(f"[sxsy 搜索] POST 请求异常: {describe_error(e)}")
                 last_error_message = self._get_sxsy_failure_message("search_post_error")
                 if attempt < total_attempts:
                     await asyncio.sleep(self.SXSY_SEARCH_RETRY_DELAY)
