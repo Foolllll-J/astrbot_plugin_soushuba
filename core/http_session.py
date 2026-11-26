@@ -1,7 +1,10 @@
 from __future__ import annotations
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
 import asyncio
 import aiohttp
+
+from astrbot.api import logger
 
 
 class ProxyError(Exception):
@@ -77,3 +80,41 @@ def build_session_factory(
 def build_direct_session_factory() -> Callable[..., aiohttp.ClientSession]:
     """直连会话工厂（不注入任何代理）。"""
     return aiohttp.ClientSession
+
+
+T = TypeVar("T")
+
+
+def is_fallback_error(exc: BaseException) -> bool:
+    return isinstance(exc, (ProxyError, *NETWORK_ERRORS)) or is_definitely_proxy_error(
+        exc
+    )
+
+
+async def run_with_fallback(
+    fn: Callable[[aiohttp.ClientSession], Awaitable[T]],
+    primary_factory,
+    secondary_factory=None,
+    *,
+    extra_errors: tuple[type[BaseException], ...] = (),
+    retry_if: Callable[[T], bool] | None = None,
+    log_label: str = "",
+) -> T:
+    """主链路失败或结果不合格时换备用链路重试一次；无备用链路则上抛。"""
+    try:
+        async with primary_factory() as session:
+            result = await fn(session)
+    except Exception as exc:
+        if secondary_factory is None:
+            raise
+        if not (is_fallback_error(exc) or isinstance(exc, extra_errors)):
+            raise
+        reason = str(exc) or type(exc).__name__
+        logger.warning(f"{log_label}主链路失败({reason})，回退备用链路…")
+    else:
+        if secondary_factory is None or retry_if is None or not retry_if(result):
+            return result
+        logger.warning(f"{log_label}主链路未得到有效结果，回退备用链路…")
+
+    async with secondary_factory() as session:
+        return await fn(session)

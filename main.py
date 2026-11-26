@@ -88,7 +88,6 @@ class SoushuBaLinkExtractorPlugin(Star):
             self.search_service,
             self.ssb_download,
             self.ssb_cache,
-            self.target_domains,
             self.session_factory,
             self.direct_session_factory,
             self.selections,
@@ -110,6 +109,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             get_kv_data=self.get_kv_data,
             put_kv_data=self.put_kv_data,
             session_factory=self.session_factory,
+            direct_session_factory=self.direct_session_factory,
             subscribers_key=self.MONITOR_SUBSCRIBERS_KEY,
         )
 
@@ -145,7 +145,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             async for result in self.ssb_flow.handle(event, arg):
                 yield result
         except ProxyError as e:
-            yield event.plain_result(f"代理连接异常，请检查代理配置: {e}")
+            yield event.plain_result(f"❌ 代理连接异常，请检查代理配置: {e}")
 
     @filter.command("sxsy", alias={"尚香书苑"})
     async def sxsy_command(self, event: AstrMessageEvent):
@@ -165,7 +165,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             if nav_link:
                 # 回写缓存供搜索复用
                 self.url_resolver.remember_sxsy_url(nav_link)
-                yield event.plain_result(f"🌸 成功获取尚香书苑最新网址：\n{nav_link}")
+                yield event.plain_result(f"🌸 成功找到尚香书苑最新网址：\n{nav_link}")
                 return
             failure_message = "❌ 抱歉，尚香书苑导航站目前无法访问或未找到最新网址。"
             configured_url = self._get_sxsy_search_base_url()
@@ -181,7 +181,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             async for result in self.sxsy_flow.handle(event, arg):
                 yield result
         except ProxyError as e:
-            yield event.plain_result(f"代理连接异常，请检查代理配置: {e}")
+            yield event.plain_result(f"❌ 代理连接异常，请检查代理配置: {e}")
         except Exception as e:
             logger.error(f"sxsy 处理出错: {e}")
             yield event.plain_result(f"❌ 处理过程中发生错误: {str(e)}，请稍后重试。")
@@ -210,7 +210,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             async for result in flow.handle_attachment_selection(event, index):
                 yield result
         except ProxyError as e:
-            yield event.plain_result(f"代理连接异常，请检查代理配置: {e}")
+            yield event.plain_result(f"❌ 代理连接异常，请检查代理配置: {e}")
         except Exception as e:
             logger.error(f"下书 处理出错: {e}")
             yield event.plain_result(f"❌ 处理过程中发生错误: {str(e)}，请稍后重试。")

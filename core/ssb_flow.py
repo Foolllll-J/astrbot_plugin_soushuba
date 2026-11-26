@@ -2,7 +2,7 @@ import aiohttp
 from astrbot.api import logger
 
 from .cache import UserSearchCache, ActiveSelectionStore, SsbSearchItem, SsbAttachment
-from .http_session import NETWORK_ERRORS, ProxyError
+from .http_session import NETWORK_ERRORS, run_with_fallback
 from .search_service import SearchService
 from .download_service import SsbDownloadService, SsbShellChallenge
 
@@ -13,7 +13,6 @@ class SsbFlow:
         search_service: SearchService,
         download_service: SsbDownloadService,
         cache: UserSearchCache,
-        target_domains: list[str],
         session_factory,
         direct_session_factory,
         selections: ActiveSelectionStore,
@@ -22,7 +21,6 @@ class SsbFlow:
         self.download_service = download_service
         self.cache = cache
         self.selections = selections
-        self.target_domains = target_domains
         self.session_factory = session_factory
         self.direct_session_factory = direct_session_factory
 
@@ -42,59 +40,22 @@ class SsbFlow:
         await event.send(event.plain_result(text))
 
     async def _exec_ssb_search(self, keyword: str):
-        """Execute ssb_search with direct-first, proxy fallback + cache refresh.
-
-        刷新触发两类：
-        - 网络层异常（NETWORK_ERRORS）：沿用旧逻辑；
-        - 登录/搜索页判定旧网址可能失效（404 登录页等）：刷新后重试一次。
-        stale 标记随本次 ssb_search 返回值传递，不读共享字段
-        （SearchService 被搜索与下载并发共用，共享标记会被覆盖）。
-        对外仍返回 3 元组，内部第 4 个元素仅用于刷新判定。
-        """
+        """直连优先，链路异常回退代理；疑似网址失效时刷新缓存重试一次。"""
         for attempt in range(2):
+            base_url = await self.search_service.resolve_nav_url(
+                "ssb", self.session_factory, self.direct_session_factory
+            )
+            if not base_url:
+                return False, SearchService.SSB_URL_NOT_FOUND_MESSAGE, []
             try:
-                try:
-                    async with self.direct_session_factory() as session:
-                        result = await self.search_service.ssb_search(
-                            session, keyword, self.target_domains
-                        )
-                        if (
-                            result[1] != SearchService.SSB_URL_NOT_FOUND_MESSAGE
-                            or not self._has_proxy()
-                        ):
-                            if (
-                                not result[0]
-                                and attempt == 0
-                                and len(result) > 3
-                                and result[3]
-                            ):
-                                logger.warning(
-                                    "[SSB] 登录/搜索页异常疑似网址变更，刷新缓存后重试..."
-                                )
-                                self.search_service.url_resolver.invalidate_ssb_url_cache()
-                                continue
-                            return result[0], result[1], result[2]
-                        logger.warning("[SSB] 直连未找到有效网址，回退代理搜索...")
-                except NETWORK_ERRORS:
-                    if not self._has_proxy():
-                        raise
-                    logger.warning("[SSB] 直连搜索失败，回退代理搜索...")
-                async with self.session_factory() as session:
-                    result = await self.search_service.ssb_search(
-                        session, keyword, self.target_domains
-                    )
-                    if (
-                        not result[0]
-                        and attempt == 0
-                        and len(result) > 3
-                        and result[3]
-                    ):
-                        logger.warning(
-                            "[SSB] 登录/搜索页异常疑似网址变更，刷新缓存后重试..."
-                        )
-                        self.search_service.url_resolver.invalidate_ssb_url_cache()
-                        continue
-                    return result[0], result[1], result[2]
+                ok, message, items, stale = await run_with_fallback(
+                    lambda session: self.search_service.ssb_search(
+                        session, keyword, base_url
+                    ),
+                    self.direct_session_factory,
+                    self.session_factory if self._has_proxy() else None,
+                    log_label="[SSB 搜索] ",
+                )
             except NETWORK_ERRORS as e:
                 if attempt == 0:
                     logger.warning(
@@ -103,20 +64,19 @@ class SsbFlow:
                     self.search_service.url_resolver.invalidate_ssb_url_cache()
                     continue
                 raise
+            if ok or not stale or attempt:
+                return ok, message, items
+            logger.warning("[SSB] 登录/搜索页异常疑似网址变更，刷新缓存后重试...")
+            self.search_service.url_resolver.invalidate_ssb_url_cache()
+        return False, SearchService.SSB_URL_NOT_FOUND_MESSAGE, []
 
     async def _exec_find_ssb_url(self):
-        """Execute find_ssb_latest_url with proxy fallback. Returns url or None."""
-        try:
-            async with self.session_factory() as session:
-                return await self.search_service.find_ssb_latest_url(
-                    session, self.target_domains, force_refresh=True
-                )
-        except ProxyError:
-            logger.warning("[SSB] 代理连接失败，回退直连获取网址...")
-            async with aiohttp.ClientSession() as session:
-                return await self.search_service.find_ssb_latest_url(
-                    session, self.target_domains, force_refresh=True
-                )
+        return await self.search_service.resolve_nav_url(
+            "ssb",
+            self.session_factory,
+            self.direct_session_factory,
+            force_refresh=True,
+        )
 
     async def _exec_post_selection(self, session, event, post, user_id, progress_sent):
         """Run post-selection logic with a given session. Returns list of results."""
@@ -166,7 +126,7 @@ class SsbFlow:
 
     async def _handle_search(self, event, keyword: str):
         if not self.search_service.check_ssb_rate_limit(40):
-            yield event.plain_result("搜书吧在 40 秒内只能进行一次搜索")
+            yield event.plain_result("❌ 搜书吧在 40 秒内只能进行一次搜索")
             return
 
         yield event.plain_result(f"🔍 正在搜书吧搜索: {keyword}...")
@@ -222,39 +182,23 @@ class SsbFlow:
             yield result
 
     async def _exec_post_selection_with_fallback(self, event, post, user_id):
-        """直连优先，异常回退代理。返回 (results, None) 或 (None, 错误文案)。"""
-        shell_on_direct = False
+        """返回 (results, None) 或 (None, 错误文案)。"""
         progress_sent = [False]
         try:
-            async with self.direct_session_factory() as session:
-                return (
-                    await self._exec_post_selection(
-                        session, event, post, user_id, progress_sent
-                    ),
-                    None,
-                )
-        except SsbShellChallenge:
-            shell_on_direct = True
-        except NETWORK_ERRORS:
-            shell_on_direct = False
-        if not self._has_proxy():
-            if shell_on_direct:
-                return None, "❌ 被站点拦截，无法解析出附件"
-            raise
-        logger.warning(
-            "[SSB] 直连%s，回退代理获取帖子信息...",
-            "被 JS 验证拦截" if shell_on_direct else "网络异常",
-        )
-        try:
-            async with self.session_factory() as session:
-                return (
-                    await self._exec_post_selection(
-                        session, event, post, user_id, progress_sent
-                    ),
-                    None,
-                )
+            results = await run_with_fallback(
+                lambda session: self._exec_post_selection(
+                    session, event, post, user_id, progress_sent
+                ),
+                self.direct_session_factory,
+                self.session_factory if self._has_proxy() else None,
+                extra_errors=(SsbShellChallenge,),
+                log_label="[SSB 帖子] ",
+            )
+            return results, None
         except SsbShellChallenge:
             return None, "❌ 被站点拦截，无法解析出附件"
+        except NETWORK_ERRORS:
+            raise
 
     async def _exec_attachment_selection(
         self, session, event, index, user_id, attachments, progress_sent
@@ -316,31 +260,18 @@ class SsbFlow:
 
         progress_sent = [False]
         try:
-            async with self.direct_session_factory() as session:
-                results = await self._exec_attachment_selection(
+            results = await run_with_fallback(
+                lambda session: self._exec_attachment_selection(
                     session, event, index, user_id, attachments, progress_sent
-                )
+                ),
+                self.direct_session_factory,
+                self.session_factory if self._has_proxy() else None,
+                extra_errors=(SsbShellChallenge,),
+                log_label="[SSB 下载] ",
+            )
         except SsbShellChallenge:
-            if not self._has_proxy():
-                yield event.plain_result("❌ 被站点拦截，无法下载附件")
-                return
-            logger.warning("[SSB] 直连被 JS 验证拦截，回退代理下载附件...")
-            try:
-                async with self.session_factory() as session:
-                    results = await self._exec_attachment_selection(
-                        session, event, index, user_id, attachments, progress_sent
-                    )
-            except SsbShellChallenge:
-                yield event.plain_result("❌ 被站点拦截，无法下载附件")
-                return
-        except NETWORK_ERRORS:
-            if not self._has_proxy():
-                raise
-            logger.warning("[SSB] 直连网络异常，回退代理下载附件...")
-            async with self.session_factory() as session:
-                results = await self._exec_attachment_selection(
-                    session, event, index, user_id, attachments, progress_sent
-                )
+            yield event.plain_result("❌ 被站点拦截，无法下载附件")
+            return
         for result in results:
             yield result
 
@@ -383,7 +314,7 @@ class SsbFlow:
                 yield event.plain_result(f"📖 成功找到搜书吧最新网址：\n{link_url}")
                 return
             yield event.plain_result(
-                "❌ 抱歉，所有导航网站均无法访问或未找到可用链接。"
+                "❌ 抱歉，搜书吧导航站目前无法访问或未找到最新网址。"
             )
             return
 

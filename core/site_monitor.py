@@ -2,11 +2,10 @@ import asyncio
 import datetime
 from typing import Dict, List, Optional, Callable, Awaitable
 
-import aiohttp
 from astrbot.api import logger
 from astrbot.api.event import MessageEventResult
 
-from .http_session import NETWORK_ERRORS, ProxyClientSession, ProxyError
+from .http_session import NETWORK_ERRORS, ProxyError, run_with_fallback
 from .url_resolver import UrlResolver
 
 
@@ -20,6 +19,7 @@ class SiteMonitorService:
         get_kv_data: Callable[[str, dict], Awaitable[dict]],
         put_kv_data: Callable[[str, dict], Awaitable[None]],
         session_factory,
+        direct_session_factory,
         subscribers_key: str = "status_monitor_subscribers",
     ):
         self.url_resolver = url_resolver
@@ -29,6 +29,7 @@ class SiteMonitorService:
         self.get_kv_data = get_kv_data
         self.put_kv_data = put_kv_data
         self.session_factory = session_factory
+        self.direct_session_factory = direct_session_factory
         self.subscribers_key = subscribers_key
 
         self._monitor_stop_event = asyncio.Event()
@@ -92,68 +93,31 @@ class SiteMonitorService:
         await self._save_monitor_subscribers()
         return True
 
-    async def _resolve_site_monitor_url(
-        self, site_key: str, session: ProxyClientSession, force_refresh: bool = False
-    ) -> Optional[str]:
-        if site_key == "ssb":
-            return await self.url_resolver.resolve_ssb_monitor_url(
-                session, force_refresh=force_refresh
-            )
-        if site_key == "sxsy":
-            return await self.url_resolver.resolve_sxsy_monitor_url(
-                session, force_refresh=force_refresh
-            )
-        return None
+    def _has_proxy(self) -> bool:
+        return bool(getattr(self.session_factory, "proxy_url", "") or "")
 
-    async def _probe_with_direct_fallback(
-        self,
-        session: aiohttp.ClientSession,
-        target_url: str,
-        site_key: str,
+    async def _probe(
+        self, target_url: str, site_key: str
     ) -> tuple[bool, str, str]:
-        """代理优先探测，网络层异常回退直连（与搜索的回退面一致）。
-
-        站点侧失败（状态码/内容）直接返回，不回退：源站可达说明路径正常。
-        """
         try:
-            ok, detail, final_url = await self.url_resolver.probe_site_access(
-                session, target_url, site_key
+            return await run_with_fallback(
+                lambda session: self.url_resolver.probe_site_access(
+                    session, target_url, site_key
+                ),
+                self.direct_session_factory,
+                self.session_factory if self._has_proxy() else None,
+                log_label=f"[状态监控] {site_key} 探测 ",
             )
-            return ok, detail, final_url
         except (ProxyError, *NETWORK_ERRORS) as e:
             if isinstance(e, asyncio.TimeoutError):
-                logger.warning(f"[状态监控] {site_key} 代理请求超时，回退直连探测…")
+                detail = str(e) or "请求超时"
             else:
-                logger.warning(
-                    f"[状态监控] {site_key} 代理连接失败({e})，回退直连探测…"
-                )
-            async with aiohttp.ClientSession() as direct_session:
-                try:
-                    ok, detail, final_url = await self.url_resolver.probe_site_access(
-                        direct_session, target_url, site_key
-                    )
-                except (ProxyError, *NETWORK_ERRORS) as e2:
-                    if isinstance(e2, asyncio.TimeoutError):
-                        detail = str(e2) or "请求超时"
-                    else:
-                        detail = str(e2) or type(e2).__name__
-                    logger.warning(f"[状态监控] {site_key} 直连探测也失败: {detail}")
-                    return (
-                        False,
-                        detail,
-                        self.url_resolver.normalize_base_url(target_url),
-                    )
-                if ok:
-                    logger.info(f"[状态监控] {site_key} 直连探测成功")
-                    return True, detail, final_url
-                logger.warning(f"[状态监控] {site_key} 直连探测也失败: {detail}")
-                return False, detail, final_url
+                detail = str(e) or type(e).__name__
+            logger.warning(f"[状态监控] {site_key} 探测失败: {detail}")
+            return False, detail, self.url_resolver.normalize_base_url(target_url)
 
     async def _check_site_status(
-        self,
-        site_key: str,
-        session: ProxyClientSession,
-        resolver: Callable[..., Awaitable[Optional[str]]],
+        self, site_key: str
     ) -> tuple[bool, str, Optional[str]]:
         state = self._monitor_states[site_key]
         current_url = state.get("real_url")
@@ -161,9 +125,7 @@ class SiteMonitorService:
         has_current = isinstance(current_url, str) and bool(current_url)
 
         if has_current:
-            ok, detail, final_url = await self._probe_with_direct_fallback(
-                session, str(current_url), site_key
-            )
+            ok, detail, final_url = await self._probe(str(current_url), site_key)
             if ok:
                 state["real_url"] = final_url
                 return True, detail, final_url
@@ -171,22 +133,12 @@ class SiteMonitorService:
 
         # 旧地址探失败时必须强制刷新导航站，否则解析器直接返回同一旧缓存。
         need_fresh = has_current
-        try:
-            resolved_url = await resolver(session, force_refresh=need_fresh)
-        except TypeError:
-            resolved_url = await resolver(session)
-        except ProxyError:
-            logger.warning(f"[状态监控] {site_key} 代理连接失败(地址解析)，回退直连…")
-            try:
-                async with aiohttp.ClientSession() as ds:
-                    resolved_url = await self._resolve_site_monitor_url(
-                        site_key, ds, force_refresh=need_fresh
-                    )
-                if resolved_url:
-                    logger.info(f"[状态监控] {site_key} 直连地址解析成功")
-            except Exception as e:
-                logger.warning(f"[状态监控] {site_key} 直连地址解析也失败: {e}")
-                resolved_url = None
+        resolved_url = await self.url_resolver.resolve_nav_url(
+            site_key,
+            self.session_factory,
+            self.direct_session_factory,
+            force_refresh=need_fresh,
+        )
 
         if not resolved_url:
             if not current_url:
@@ -194,9 +146,7 @@ class SiteMonitorService:
             return False, last_error or "访问失败", str(current_url)
 
         if resolved_url != current_url:
-            ok, detail, final_url = await self._probe_with_direct_fallback(
-                session, resolved_url, site_key
-            )
+            ok, detail, final_url = await self._probe(resolved_url, site_key)
             if ok:
                 state["real_url"] = final_url
                 return True, detail, final_url
@@ -229,8 +179,6 @@ class SiteMonitorService:
         is_ok: bool,
         detail: str,
         real_url: Optional[str],
-        session: ProxyClientSession,
-        resolver: Callable[..., Awaitable[Optional[str]]],
     ) -> tuple[bool, str, Optional[str]]:
         if is_ok:
             return is_ok, detail, real_url
@@ -251,9 +199,7 @@ class SiteMonitorService:
         )
         await asyncio.sleep(self.monitor_failure_recheck_delay)
 
-        retry_ok, retry_detail, retry_real_url = await self._check_site_status(
-            site_key, session, resolver
-        )
+        retry_ok, retry_detail, retry_real_url = await self._check_site_status(site_key)
         if retry_ok:
             logger.debug(
                 f"[状态监控] {site_name} 首次异常后复检恢复，忽略本次异常告警。"
@@ -337,52 +283,21 @@ class SiteMonitorService:
         if not has_ssb_subscribers and not has_sxsy_subscribers:
             return
 
-        async with self.session_factory() as session:
-            if has_ssb_subscribers:
-                ok, detail, real_url = await self._check_site_status(
-                    "ssb",
-                    session,
-                    lambda sess, force_refresh=False: self._resolve_site_monitor_url(
-                        "ssb", sess, force_refresh=force_refresh
-                    ),
-                )
-                ok, detail, real_url = await self._confirm_failure_with_recheck(
-                    "ssb",
-                    "搜书吧",
-                    ok,
-                    detail,
-                    real_url,
-                    session,
-                    lambda sess, force_refresh=False: self._resolve_site_monitor_url(
-                        "ssb", sess, force_refresh=force_refresh
-                    ),
-                )
-                await self._handle_site_transition(
-                    "ssb", "搜书吧", ok, detail, real_url
-                )
+        if has_ssb_subscribers:
+            ok, detail, real_url = await self._check_site_status("ssb")
+            ok, detail, real_url = await self._confirm_failure_with_recheck(
+                "ssb", "搜书吧", ok, detail, real_url
+            )
+            await self._handle_site_transition("ssb", "搜书吧", ok, detail, real_url)
 
-            if has_sxsy_subscribers:
-                ok, detail, real_url = await self._check_site_status(
-                    "sxsy",
-                    session,
-                    lambda sess, force_refresh=False: self._resolve_site_monitor_url(
-                        "sxsy", sess, force_refresh=force_refresh
-                    ),
-                )
-                ok, detail, real_url = await self._confirm_failure_with_recheck(
-                    "sxsy",
-                    "尚香书苑",
-                    ok,
-                    detail,
-                    real_url,
-                    session,
-                    lambda sess, force_refresh=False: self._resolve_site_monitor_url(
-                        "sxsy", sess, force_refresh=force_refresh
-                    ),
-                )
-                await self._handle_site_transition(
-                    "sxsy", "尚香书苑", ok, detail, real_url
-                )
+        if has_sxsy_subscribers:
+            ok, detail, real_url = await self._check_site_status("sxsy")
+            ok, detail, real_url = await self._confirm_failure_with_recheck(
+                "sxsy", "尚香书苑", ok, detail, real_url
+            )
+            await self._handle_site_transition(
+                "sxsy", "尚香书苑", ok, detail, real_url
+            )
 
     async def _monitor_loop(self):
         while not self._monitor_stop_event.is_set():

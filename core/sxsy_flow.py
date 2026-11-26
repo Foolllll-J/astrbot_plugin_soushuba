@@ -4,7 +4,7 @@ import aiohttp
 from astrbot.api import logger
 
 from .cache import UserSearchCache, ActiveSelectionStore, SsbSearchItem, SsbAttachment
-from .http_session import NETWORK_ERRORS
+from .http_session import NETWORK_ERRORS, run_with_fallback
 from .search_service import SearchService
 from .download_service import SsbDownloadService
 
@@ -41,18 +41,16 @@ class SxsyFlow:
     async def _send_plain_immediately(self, event, text: str):
         await event.send(event.plain_result(text))
 
-    async def _search_once(self, keyword: str, use_proxy: bool):
-        """直连时导航解析走代理会话；有代理时直连仅尝试一次。"""
+    async def _search_body(self, keyword: str, base_url: str, use_proxy: bool):
         if use_proxy:
-            async with self.session_factory() as session:
-                return await self.search_service.sxsy_search(session, keyword)
-        attempts = 1 if self._has_proxy() else None
-        async with self.direct_session_factory() as session:
+            attempts = None
+            factory = self.session_factory
+        else:
+            attempts = 1 if self._has_proxy() else None
+            factory = self.direct_session_factory
+        async with factory() as session:
             return await self.search_service.sxsy_search(
-                session,
-                keyword,
-                nav_session_factory=self.session_factory,
-                max_attempts=attempts,
+                session, keyword, base_url, max_attempts=attempts
             )
 
     def _search_failure(self):
@@ -63,14 +61,14 @@ class SxsyFlow:
             False,
         )
 
-    async def _search_after_network_error(self, exc, keyword: str):
+    async def _search_after_network_error(self, exc, keyword: str, base_url: str):
         """直连网络异常：有代理则换代理重试，否则降级为错误文案。"""
         if not self._has_proxy():
             logger.error(f"[SXSY] 直连搜索异常: {exc}")
             return self._search_failure()
         logger.warning(f"[SXSY] 直连搜索失败({exc})，回退代理搜索...")
         try:
-            return await self._search_once(keyword, use_proxy=True)
+            return await self._search_body(keyword, base_url, use_proxy=True)
         except NETWORK_ERRORS as e:
             logger.error(f"[SXSY] 代理搜索同样失败: {e}")
             # 网络失败不代表地址失效，保留缓存
@@ -80,10 +78,15 @@ class SxsyFlow:
         """直连优先，网络异常回退代理；网址疑似失效时清缓存重试一次。"""
         result = self._search_failure()
         for attempt in range(2):
+            base_url = await self.search_service.resolve_nav_url(
+                "sxsy", self.session_factory, self.direct_session_factory
+            )
+            if not base_url:
+                return False, SearchService.SXSY_URL_NOT_FOUND_MESSAGE, []
             try:
-                result = await self._search_once(keyword, use_proxy=False)
+                result = await self._search_body(keyword, base_url, use_proxy=False)
             except NETWORK_ERRORS as e:
-                result = await self._search_after_network_error(e, keyword)
+                result = await self._search_after_network_error(e, keyword, base_url)
             ok, _, _, stale = result
             if ok or not stale or attempt:
                 break
@@ -188,19 +191,14 @@ class SxsyFlow:
             post = items[index - 1]
 
         progress_sent = [False]
-        try:
-            async with self.direct_session_factory() as session:
-                results = await self._exec_post_selection(
-                    session, event, post, user_id, progress_sent
-                )
-        except NETWORK_ERRORS:
-            if not self._has_proxy():
-                raise
-            logger.warning("[SXSY] 直连获取帖子信息失败，回退代理...")
-            async with self.session_factory() as session:
-                results = await self._exec_post_selection(
-                    session, event, post, user_id, progress_sent
-                )
+        results = await run_with_fallback(
+            lambda session: self._exec_post_selection(
+                session, event, post, user_id, progress_sent
+            ),
+            self.direct_session_factory,
+            self.session_factory if self._has_proxy() else None,
+            log_label="[SXSY 帖子] ",
+        )
         for result in results:
             yield result
 
@@ -253,19 +251,14 @@ class SxsyFlow:
             return
 
         progress_sent = [False]
-        try:
-            async with self.direct_session_factory() as session:
-                results = await self._exec_attachment_selection(
-                    session, event, index, user_id, attachments, progress_sent
-                )
-        except NETWORK_ERRORS:
-            if not self._has_proxy():
-                raise
-            logger.warning("[SXSY] 直连下载网络异常，回退代理下载附件...")
-            async with self.session_factory() as session:
-                results = await self._exec_attachment_selection(
-                    session, event, index, user_id, attachments, progress_sent
-                )
+        results = await run_with_fallback(
+            lambda session: self._exec_attachment_selection(
+                session, event, index, user_id, attachments, progress_sent
+            ),
+            self.direct_session_factory,
+            self.session_factory if self._has_proxy() else None,
+            log_label="[SXSY 下载] ",
+        )
         for result in results:
             yield result
 

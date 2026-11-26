@@ -11,6 +11,7 @@ from .http_session import (
     NETWORK_ERRORS,
     ProxyError,
     is_definitely_proxy_error,
+    run_with_fallback,
 )
 
 
@@ -132,8 +133,10 @@ class UrlResolver:
                 return link_url
 
         except Exception as e:
-            if is_definitely_proxy_error(e):
-                raise ProxyError(str(e)) from e
+            if is_definitely_proxy_error(e) or isinstance(
+                e, (aiohttp.ClientConnectionError, asyncio.TimeoutError)
+            ):
+                raise
             logger.error(f"访问 {url} 失败: {e}")
         return None
 
@@ -191,8 +194,13 @@ class UrlResolver:
             navigation_urls = {
                 self.normalize_base_url(domain_url) for domain_url in self.target_domains
             }
+            transport_error: BaseException | None = None
             for domain_url in self.target_domains:
-                link_url = await self.extract_link_from_url(session, domain_url)
+                try:
+                    link_url = await self.extract_link_from_url(session, domain_url)
+                except (aiohttp.ClientConnectionError, asyncio.TimeoutError, ProxyError) as e:
+                    transport_error = transport_error or e
+                    continue
                 if link_url:
                     url = self.normalize_base_url(link_url)
                     if url in navigation_urls:
@@ -202,6 +210,8 @@ class UrlResolver:
                         logger.debug(f"[SSB 网址缓存] 更新: {self._ssb_url_cache} -> {url}")
                     self._ssb_url_cache = url
                     return url
+            if transport_error is not None:
+                raise transport_error
             return None
 
     async def resolve_sxsy_monitor_url(
@@ -236,6 +246,37 @@ class UrlResolver:
                 )
                 return self._sxsy_url_cache
             logger.warning("[状态监控] 未配置 sxsy_url 且导航站未解析到地址")
+            return None
+
+    async def resolve_nav_url(
+        self,
+        site_key: str,
+        proxy_factory,
+        direct_factory,
+        force_refresh: bool = False,
+    ) -> Optional[str]:
+        has_proxy = bool(getattr(proxy_factory, "proxy_url", "") or "")
+
+        async def _resolve(session):
+            if site_key == "ssb":
+                return await self.resolve_ssb_monitor_url(
+                    session, force_refresh=force_refresh
+                )
+            return await self.resolve_sxsy_monitor_url(
+                session, force_refresh=force_refresh
+            )
+
+        try:
+            return await run_with_fallback(
+                _resolve,
+                proxy_factory,
+                direct_factory if has_proxy else None,
+                retry_if=lambda url: not url,
+                log_label=f"[{site_key.upper()} 导航站] ",
+            )
+        except (ProxyError, *NETWORK_ERRORS) as e:
+            reason = str(e) or type(e).__name__
+            logger.warning(f"[{site_key.upper()} 导航站] 代理与直连均不可用: {reason}")
             return None
 
     def check_ssb_page_health(self, html: str) -> Optional[str]:

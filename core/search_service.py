@@ -17,7 +17,8 @@ from .http_session import NETWORK_ERRORS, ProxyError
 
 
 class SearchService:
-    SSB_URL_NOT_FOUND_MESSAGE = " 无法获取搜书吧最新网址，请稍后再试。"
+    SSB_URL_NOT_FOUND_MESSAGE = "❌ 无法获取搜书吧最新网址，请稍后再试。"
+    SXSY_URL_NOT_FOUND_MESSAGE = "❌ 尚香书苑未配置网址，且导航站未获取到可用地址，请稍后重试。"
     SSB_LOGIN_RETRY_ATTEMPTS = 2
     SSB_LOGIN_RETRY_DELAY = 1.0
     # 登录失败原因中，意味着旧网址可能已失效、值得刷新缓存重试的子集。
@@ -471,31 +472,33 @@ class SearchService:
             logger.error(f"[SSB 登录] 异常: {e}")
         return False, "搜书吧登录时发生异常，请稍后重试。", "login_exception"
 
-    async def find_ssb_latest_url(
-        self, session: aiohttp.ClientSession, target_domains: list[str],
-        force_refresh: bool = False
+    async def resolve_nav_url(
+        self,
+        site_key: str,
+        proxy_factory,
+        direct_factory,
+        force_refresh: bool = False,
     ) -> Optional[str]:
-        return await self.url_resolver.resolve_ssb_monitor_url(
-            session, force_refresh=force_refresh
+        return await self.url_resolver.resolve_nav_url(
+            site_key,
+            proxy_factory,
+            direct_factory,
+            force_refresh=force_refresh,
         )
 
     async def ssb_search(
         self,
         session: aiohttp.ClientSession,
         keyword: str,
-        target_domains: list[str],
+        base_url: str,
     ) -> tuple[bool, str, list[SsbSearchItem], bool]:
         """搜索。第四个返回值为本次失败是否疑似旧网址失效，可触发刷新重试。"""
         ssb_auth = self.auth_cfg.get("ssb", "")
         if not ssb_auth or "&" not in ssb_auth:
-            return False, " 请先在插件配置中设置 ssb_auth (格式: 账号&密码)。", [], False
+            return False, "❌ 请先在插件配置中设置 ssb_auth (格式: 账号&密码)。", [], False
 
         username, password = ssb_auth.split("&", 1)
 
-        try:
-            base_url = await self.find_ssb_latest_url(session, target_domains)
-        except ProxyError:
-            raise
         if not base_url:
             return False, self.SSB_URL_NOT_FOUND_MESSAGE, [], False
 
@@ -632,8 +635,7 @@ class SearchService:
         self,
         session: aiohttp.ClientSession,
         keyword: str,
-        nav_session_factory=None,
-        force_refresh: bool = False,
+        base_url: str,
         max_attempts: int | None = None,
     ) -> tuple[bool, str, list[SsbSearchItem], bool]:
         """第 4 个返回值标记本次失败是否疑似网址失效，用于触发清缓存重试。
@@ -649,25 +651,8 @@ class SearchService:
         if not cookie:
             return False, "❌ 请先在插件配置中设置尚香书苑 Cookie。", [], False
 
-        base_url = self.url_resolver.get_sxsy_search_base_url()
         if not base_url:
-            # 导航解析使用独立会话（通常为代理），与正文链路解耦
-            if nav_session_factory is None:
-                base_url = await self.url_resolver.resolve_sxsy_monitor_url(
-                    session, force_refresh=force_refresh
-                )
-            else:
-                async with nav_session_factory() as nav_session:
-                    base_url = await self.url_resolver.resolve_sxsy_monitor_url(
-                        nav_session, force_refresh=force_refresh
-                    )
-        if not base_url:
-            return (
-                False,
-                "❌ 尚香书苑未配置网址，且导航站未获取到可用地址，请稍后重试。",
-                [],
-                False,
-            )
+            return False, self.SXSY_URL_NOT_FOUND_MESSAGE, [], False
 
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
