@@ -170,6 +170,50 @@ class SsbDownloadService:
             user_remain = max(user_limit - int(usage["users"].get(str(user_id), 0)), 0)
         return True, "", user_remain
 
+    async def _refund_coin_budget(
+        self,
+        user_id: str,
+        is_admin: bool,
+        cost: int,
+    ) -> Optional[int]:
+        """退回未成交占用的额度"""
+        if is_admin or cost <= 0:
+            return None
+        user_limit = self._get_user_coin_limit()
+        total_limit = self._get_total_coin_limit()
+        if user_limit <= 0 and total_limit <= 0:
+            return None
+        usage = await self._load_coin_usage()
+        users = usage.get("users", {})
+        users[str(user_id)] = max(int(users.get(str(user_id), 0)) - cost, 0)
+        usage["users"] = users
+        usage["total"] = max(int(usage.get("total", 0)) - cost, 0)
+        await self._save_coin_usage(usage)
+        if user_limit > 0:
+            return max(user_limit - int(users[str(user_id)]), 0)
+        return None
+
+    async def _sxsy_attachment_unlocked(
+        self,
+        session: aiohttp.ClientSession,
+        post_url: str,
+        aid: str,
+    ) -> bool:
+        """回查帖子页，确认附件已解锁出直链"""
+        try:
+            html, final_url = await self._fetch_post_html(
+                session,
+                post_url,
+                extra_headers=self._get_sxsy_headers(referer=post_url),
+            )
+        except Exception:
+            return False
+        resolved = self._extract_download_url(html, final_url, aid)
+        if not resolved:
+            return False
+        lowered = resolved.lower()
+        return "mod=attachment" in lowered or "attachment.php" in lowered
+
     def _get_sxsy_headers(
         self,
         referer: Optional[str] = None,
@@ -793,12 +837,14 @@ console.log(JSON.stringify(captured));
         """
         # 常见格式：succeedhandle_register('url', 'msg', {...});
         # SXSY 样式：succeedhandle_attachpay('url', 'msg', {...});
+        # handlekey 缺失时回调名为 succeedhandle_，一并识别
         match = re.search(
-            r"succeedhandle_[a-zA-Z0-9_]+\(\s*'([^']+)'\s*,\s*'([^']+)'",
+            r"succeedhandle_[a-zA-Z0-9_]*\(\s*'([^']+)'\s*,\s*'([^']+)'",
             text,
         )
         if match:
-            return match.group(1), match.group(2)
+            url = match.group(1).replace("&amp;", "&")
+            return url, match.group(2).replace("\\'", "'")
         return None, None
 
     def _extract_inajax_message(self, text: str) -> Optional[str]:
@@ -811,6 +857,12 @@ console.log(JSON.stringify(captured));
         if match:
             cdata = match.group(1)
         raw = cdata or text
+        # msgtype=3 时不渲染正文，文案只在回调脚本里
+        match = re.search(
+            r"(?:errorhandle_[a-zA-Z0-9_]*|showMessage)\(\s*'([^']+)'", raw
+        )
+        if match:
+            return match.group(1).replace("\\'", "'")
         # 移除 script/style
         raw = re.sub(r"<script[^>]*>.*?</script>", " ", raw, flags=re.S)
         raw = re.sub(r"<style[^>]*>.*?</style>", " ", raw, flags=re.S)
@@ -1025,6 +1077,19 @@ console.log(JSON.stringify(captured));
         pre_html = self._extract_cdata_html(pre_text)
         formhash = self._parse_formhash(pre_html)
         if not formhash:
+            # 已购时直接回直链，不下发表单
+            bought_url, bought_msg = self._parse_succeedhandle_register(pre_text)
+            if bought_url and (
+                "mod=attachment" in bought_url or "attachment.php" in bought_url
+            ):
+                logger.debug(f"[SXSY 下载] 附件已购买，跳过购买: {bought_url[:120]}")
+                return (
+                    True,
+                    bought_msg or "已购买",
+                    urljoin(post_url, bought_url),
+                    0,
+                    None,
+                )
             msg_text = self._extract_inajax_message(pre_text)
             return False, msg_text or "预取购买信息失败", None, 0, None
 
@@ -1085,6 +1150,13 @@ console.log(JSON.stringify(captured));
                     download_url = None
                 return True, msg or "购买成功", download_url, coin_cost, remain_after
             msg_text = self._extract_inajax_message(text)
+            preview = " ".join((text or "").split())[:200]
+            logger.warning(f"[SXSY 下载] 购买响应未解析: {preview or '-'}")
+            # 回执未识别但附件已解锁，按成交处理
+            if await self._sxsy_attachment_unlocked(session, post_url, aid):
+                logger.debug("[SXSY 下载] 回执未识别但附件已解锁，按购买成功处理")
+                return True, "购买成功", None, coin_cost, remain_after
+            remain_after = await self._refund_coin_budget(user_id, is_admin, coin_cost)
             return False, msg_text or "购买失败", None, 0, remain_after
 
     async def download_sxsy_attachment(
@@ -1364,6 +1436,19 @@ console.log(JSON.stringify(captured));
         pre_html = self._extract_cdata_html(pre_text)
         formhash = self._parse_formhash(pre_html)
         if not formhash:
+            # 已购时直接回直链，不下发表单
+            bought_url, bought_msg = self._parse_succeedhandle_register(pre_text)
+            if bought_url and (
+                "mod=attachment" in bought_url or "attachment.php" in bought_url
+            ):
+                logger.debug(f"[SSB 下载] 附件已购买，跳过购买: {bought_url[:120]}")
+                return (
+                    True,
+                    bought_msg or "已购买",
+                    urljoin(post_url, bought_url),
+                    0,
+                    None,
+                )
             msg_text = self._extract_inajax_message(pre_text)
             return False, msg_text or "预取购买信息失败", None, 0, None
 
@@ -1395,9 +1480,11 @@ console.log(JSON.stringify(captured));
             "handlekey": "register",
         }
         data = urlencode(payload, encoding="gbk").encode("gbk")
+        # query 同步一份，兼容只认 $_GET 的分支
         pay_url = (
             f"https://{urlparse(post_url).netloc}/forum.php"
-            f"?mod=misc&action=attachpay&tid={tid}"
+            f"?mod=misc&action=attachpay&tid={tid}&aid={aid}"
+            f"&formhash={formhash}&handlekey=register"
             f"&paysubmit=yes&infloat=yes&inajax=1"
         )
         logger.debug(f"[SSB 下载] 尝试购买附件: aid={aid}, tid={tid}")
@@ -1421,8 +1508,18 @@ console.log(JSON.stringify(captured));
                 download_url = urljoin(post_url, url) if url else None
                 return True, msg or "购买成功", download_url, coin_cost, remain_after
             msg_text = self._extract_inajax_message(text)
-            preview = (msg_text or text).strip().replace("\n", " ")[:200]
-            logger.warning(f"[SSB 下载] 购买响应未识别: {preview}")
+            preview = " ".join((text or "").split())[:200]
+            logger.warning(f"[SSB 下载] 购买响应未解析: {preview or '-'}")
+            # 回执未识别但附件已解锁，按成交处理
+            try:
+                page, page_url = await self._fetch_post_html(session, post_url)
+                unlocked = self._extract_download_url(page, page_url, aid) or ""
+            except Exception:
+                unlocked = ""
+            if unlocked and "mod=attachment" in unlocked.lower():
+                logger.debug("[SSB 下载] 回执未识别但附件已解锁，按购买成功处理")
+                return True, "购买成功", unlocked, coin_cost, remain_after
+            remain_after = await self._refund_coin_budget(user_id, is_admin, coin_cost)
             return False, msg_text or "购买失败", None, 0, remain_after
 
     def _extract_ssb_regen_attachment_url(
