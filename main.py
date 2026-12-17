@@ -16,6 +16,7 @@ from .core.http_session import (
     build_session_factory,
     build_direct_session_factory,
     describe_error,
+    run_with_fallback,
     ProxyError,
 )
 from .core.ssb_flow import SsbFlow
@@ -32,8 +33,6 @@ class SoushuBaLinkExtractorPlugin(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
         self.target_domains: List[str] = [
-            "https://soushu2022.com",
-            "https://soushu2025.com",
             "https://soushu2030.com",
             "https://soushu2035.com",
         ]
@@ -274,88 +273,108 @@ class SoushuBaLinkExtractorPlugin(Star):
         async for result in self._handle_monitor_command(event, "sxsy", "尚香书苑"):
             yield result
 
-    async def _find_nav_links(self, session_factory, target_urls, link_regex) -> list:
-        """Collect all nav links from a list of nav URLs using given session factory."""
+    async def _find_nav_links(self, session, target_urls, link_regex) -> list:
+        """Collect all nav links from a list of nav URLs using given session."""
         collected: List[str] = []
-        async with session_factory() as session:
-            for url in target_urls:
-                try:
-                    async with session.get(
-                        url, headers=self.headers, timeout=10
-                    ) as response:
-                        if response.status == 200:
-                            text = await self._get_text(response)
-                            soup = BeautifulSoup(text, "lxml")
-                            for link_element in soup.find_all("a", string=link_regex):
-                                href = link_element.get("href")
-                                if href and href not in collected:
-                                    collected.append(href)
-                except (
-                    aiohttp.ClientProxyConnectionError,
-                    aiohttp.ClientHttpProxyError,
-                ):
-                    raise
-                except Exception:
-                    continue
-        return collected
-
-    async def _find_uaa_links(self, session_factory) -> list:
-        """Collect all uaa nav links using given session factory."""
-        url = "https://uaadizhi.com/"
-        collected: List[str] = []
-        async with session_factory() as session:
+        for url in target_urls:
             try:
                 async with session.get(
                     url, headers=self.headers, timeout=10
                 ) as response:
-                    if response.status == 200:
-                        text = await self._get_text(response)
-                        soup = BeautifulSoup(text, "lxml")
-                        for li in soup.find_all("li"):
-                            span = li.find("span")
-                            if span and "最新" in span.get_text():
-                                a_tag = li.find("a")
-                                if a_tag and a_tag.get("href"):
-                                    href = a_tag["href"]
-                                    if href not in collected:
-                                        collected.append(href)
+                    if response.status != 200:
+                        logger.warning(f"[导航解析] {url} HTTP {response.status}")
+                        continue
+                    text = await self._get_text(response)
+                    soup = BeautifulSoup(text, "lxml")
+                    matched = soup.find_all("a", string=link_regex)
+                    if not matched:
+                        title = soup.title.get_text(strip=True) if soup.title else ""
+                        logger.warning(
+                            f"[导航解析] {url} 未匹配到链接: title={title!r} len={len(text)}"
+                        )
+                    for link_element in matched:
+                        href = link_element.get("href")
+                        if href and href not in collected:
+                            collected.append(href)
             except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
                 raise
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"[导航解析] {url} 请求失败: {describe_error(e)}")
+                continue
+        return collected
+
+    async def _collect_nav_links(self, target_navs, link_regex, log_label) -> list:
+        has_proxy = bool(getattr(self.session_factory, "proxy_url", "") or "")
+        return await run_with_fallback(
+            lambda session: self._find_nav_links(session, target_navs, link_regex),
+            self.session_factory,
+            self.direct_session_factory if has_proxy else None,
+            retry_if=lambda links: not links,
+            log_label=log_label,
+        )
+
+    async def _find_uaa_links(self, session) -> list:
+        """Collect all uaa nav links using given session."""
+        url = "https://uaadizhi.com/"
+        collected: List[str] = []
+        try:
+            async with session.get(
+                url, headers=self.headers, timeout=10
+            ) as response:
+                if response.status == 200:
+                    text = await self._get_text(response)
+                    soup = BeautifulSoup(text, "lxml")
+                    for li in soup.find_all("li"):
+                        span = li.find("span")
+                        if span and "最新" in span.get_text():
+                            a_tag = li.find("a")
+                            if a_tag and a_tag.get("href"):
+                                href = a_tag["href"]
+                                if href not in collected:
+                                    collected.append(href)
+        except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
+            raise
+        except Exception as e:
+            logger.warning(f"[导航解析] {url} 请求失败: {describe_error(e)}")
         return collected
 
     async def _find_jm_links(self, session_factory) -> dict:
         """Collect JM comic site links and app download link using given session factory."""
-        url = "https://jmcomicmi.net/"
+        nav_urls = ("https://jmcomicmi.net/", "https://jmcomicvv.site/")
         collected: dict = {"sites": [], "app": None}
         async with session_factory() as session:
-            try:
-                async with session.get(
-                    url, headers=self.headers, timeout=10
-                ) as response:
-                    if response.status == 200:
+            for url in nav_urls:
+                try:
+                    async with session.get(
+                        url, headers=self.headers, timeout=10, allow_redirects=True
+                    ) as response:
+                        if response.status != 200:
+                            continue
+                        if str(response.url) != url:
+                            logger.debug(f"[JM] {url} 重定向至 {response.url}")
                         text = await self._get_text(response)
-                        soup = BeautifulSoup(text, "lxml")
-                        for cls in ("china", "first_line", "second_line"):
-                            div = soup.find("div", class_=cls)
-                            if div:
-                                for span in div.find_all("span"):
-                                    site = span.get_text(strip=True)
-                                    if site and site not in collected["sites"]:
-                                        collected["sites"].append(site)
-                        app_div = soup.find("div", class_="app")
-                        if app_div:
-                            spans = [
-                                span.get_text(strip=True)
-                                for span in app_div.find_all("span")
-                            ]
-                            if spans:
-                                collected["app"] = spans[0]
-            except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
-                raise
-            except Exception:
-                pass
+                    soup = BeautifulSoup(text, "lxml")
+                    for cls in ("china", "first_line", "second_line"):
+                        div = soup.find("div", class_=cls)
+                        if div:
+                            for span in div.find_all("span"):
+                                site = span.get_text(strip=True)
+                                if site and site not in collected["sites"]:
+                                    collected["sites"].append(site)
+                    app_div = soup.find("div", class_="app")
+                    if app_div:
+                        spans = [
+                            span.get_text(strip=True)
+                            for span in app_div.find_all("span")
+                        ]
+                        if spans:
+                            collected["app"] = spans[0]
+                    if collected["sites"] or collected["app"]:
+                        return collected
+                except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
+                    raise
+                except Exception:
+                    continue
         return collected
 
     @filter.command("jm", alias={"禁漫天堂"})
@@ -383,14 +402,12 @@ class SoushuBaLinkExtractorPlugin(Star):
         """获取第一会所的网址"""
         target_navs = ["http://sis001dz.org/", "http://www.sis001home.com/"]
         try:
-            links = await self._find_nav_links(
-                self.session_factory, target_navs, re.compile(r"地址一")
+            links = await self._collect_nav_links(
+                target_navs, re.compile(r"地址一"), "[SIS] "
             )
-        except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
-            logger.warning("[SIS] 代理连接失败，回退直连获取网址...")
-            links = await self._find_nav_links(
-                aiohttp.ClientSession, target_navs, re.compile(r"地址一")
-            )
+        except Exception as e:
+            logger.warning(f"[SIS] 导航站解析异常: {describe_error(e)}")
+            links = []
         if links:
             link = random.choice(links)
             yield event.plain_result(f"🔞 成功找到第一会所最新网址：\n{link}")
@@ -402,14 +419,12 @@ class SoushuBaLinkExtractorPlugin(Star):
         """获取第一版主的网址"""
         target_navs = ["https://www.龙腾小说.com/", "http://01bz.cc/"]
         try:
-            links = await self._find_nav_links(
-                self.session_factory, target_navs, re.compile(r"最新线路")
+            links = await self._collect_nav_links(
+                target_navs, re.compile(r"最新线路"), "[01BZ] "
             )
-        except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
-            logger.warning("[01BZ] 代理连接失败，回退直连获取网址...")
-            links = await self._find_nav_links(
-                aiohttp.ClientSession, target_navs, re.compile(r"最新线路")
-            )
+        except Exception as e:
+            logger.warning(f"[01BZ] 导航站解析异常: {describe_error(e)}")
+            links = []
         if links:
             link = random.choice(links)
             yield event.plain_result(f"📚 成功找到第一版主最新网址：\n{link}")
@@ -419,11 +434,18 @@ class SoushuBaLinkExtractorPlugin(Star):
     @filter.command("uaa", alias={"有爱爱"})
     async def uaa_command(self, event: AstrMessageEvent):
         """获取有爱爱的网址"""
+        has_proxy = bool(getattr(self.session_factory, "proxy_url", "") or "")
         try:
-            links = await self._find_uaa_links(self.session_factory)
-        except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
-            logger.warning("[UAA] 代理连接失败，回退直连获取网址...")
-            links = await self._find_uaa_links(aiohttp.ClientSession)
+            links = await run_with_fallback(
+                self._find_uaa_links,
+                self.session_factory,
+                self.direct_session_factory if has_proxy else None,
+                retry_if=lambda links: not links,
+                log_label="[UAA] ",
+            )
+        except Exception as e:
+            logger.warning(f"[UAA] 导航站解析异常: {describe_error(e)}")
+            links = []
         if links:
             link = random.choice(links)
             yield event.plain_result(f"💕 成功找到有爱爱最新网址：\n{link}")
