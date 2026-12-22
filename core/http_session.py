@@ -1,5 +1,6 @@
 from __future__ import annotations
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import TypeVar
 import asyncio
 import aiohttp
@@ -65,21 +66,142 @@ class ProxyClientSession:
         return getattr(self._session, item)
 
 
-def build_session_factory(
-    plugin_config: dict | None,
-) -> Callable[..., ProxyClientSession]:
-    proxy_url = str((plugin_config or {}).get("proxy_url", "") or "").strip()
+class _IdentityState:
+    __slots__ = ("jar", "direct", "proxy", "login_lock")
 
-    def _factory(*args, **kwargs) -> ProxyClientSession:
-        return ProxyClientSession(*args, proxy_url=proxy_url, **kwargs)
+    def __init__(self, jar: aiohttp.CookieJar, login_lock: asyncio.Lock):
+        self.jar = jar
+        # 直连与代理共享同一个 jar，回退链路时登录态可延续
+        self.direct: aiohttp.ClientSession | None = None
+        self.proxy: ProxyClientSession | None = None
+        self.login_lock = login_lock
 
-    _factory.proxy_url = proxy_url
-    return _factory
+
+class SessionPool:
+    """按身份隔离 Cookie 的会话池，session 跨命令复用连接。"""
+
+    def __init__(
+        self,
+        proxy_url: str = "",
+        *,
+        limit_per_host: int = 8,
+        keepalive_timeout: float = 60,
+    ):
+        self.proxy_url = str(proxy_url or "").strip()
+        self._limit_per_host = limit_per_host
+        self._keepalive_timeout = keepalive_timeout
+        self._states: dict[str, _IdentityState] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._seeds: dict[str, Callable[[aiohttp.CookieJar], None]] = {}
+        self._closed = False
+
+    @property
+    def has_proxy(self) -> bool:
+        return bool(self.proxy_url)
+
+    def register_seed(
+        self, identity: str, seed: Callable[[aiohttp.CookieJar], None]
+    ) -> None:
+        self._seeds[identity] = seed
+        state = self._states.get(identity)
+        if state is not None:
+            self._seed_jar(identity, state.jar)
+
+    def login_lock(self, identity: str) -> asyncio.Lock:
+        lock = self._locks.get(identity)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[identity] = lock
+        return lock
+
+    def _seed_jar(self, identity: str, jar: aiohttp.CookieJar) -> None:
+        seed = self._seeds.get(identity)
+        if seed is None:
+            return
+        try:
+            seed(jar)
+        except Exception as exc:
+            logger.warning(
+                f"[HTTP 会话池] 初始化 {identity} Cookie 失败: {describe_error(exc)}"
+            )
+
+    def _build_connector(self) -> aiohttp.TCPConnector:
+        return aiohttp.TCPConnector(
+            limit_per_host=self._limit_per_host,
+            keepalive_timeout=self._keepalive_timeout,
+        )
+
+    def _create_session(self, jar: aiohttp.CookieJar, use_proxy: bool):
+        if use_proxy:
+            return ProxyClientSession(
+                cookie_jar=jar,
+                connector=self._build_connector(),
+                proxy_url=self.proxy_url,
+            )
+        return aiohttp.ClientSession(cookie_jar=jar, connector=self._build_connector())
+
+    def _get_state(self, identity: str) -> _IdentityState:
+        state = self._states.get(identity)
+        if state is None:
+            jar = aiohttp.CookieJar()
+            state = _IdentityState(jar, self.login_lock(identity))
+            self._states[identity] = state
+            self._seed_jar(identity, jar)
+        if state.direct is None or state.direct.closed:
+            state.direct = self._create_session(state.jar, use_proxy=False)
+        if self.proxy_url and (state.proxy is None or state.proxy.closed):
+            state.proxy = self._create_session(state.jar, use_proxy=True)
+        return state
+
+    @asynccontextmanager
+    async def acquire(
+        self, identity: str = "anon", *, use_proxy: bool = False
+    ) -> AsyncIterator[aiohttp.ClientSession]:
+        if self._closed:
+            raise RuntimeError("SessionPool already closed")
+        state = self._get_state(identity)
+        session = (
+            state.proxy if (use_proxy and state.proxy is not None) else state.direct
+        )
+        # 退出不关闭 session，连接留在池中复用
+        yield session
+
+    def factory(self, identity: str = "anon", *, use_proxy: bool = False):
+        pool = self
+
+        def _factory():
+            return pool.acquire(identity, use_proxy=use_proxy)
+
+        # 兼容 url_resolver 等调用方对 proxy_url 属性的探测
+        _factory.proxy_url = self.proxy_url
+        return _factory
+
+    async def close(self) -> None:
+        self._closed = True
+        states = list(self._states.values())
+        self._states.clear()
+        for state in states:
+            for session in (state.direct, state.proxy):
+                if session is None or session.closed:
+                    continue
+                try:
+                    await session.close()
+                except Exception as exc:
+                    logger.debug(f"[HTTP 会话池] 关闭会话异常: {describe_error(exc)}")
 
 
-def build_direct_session_factory() -> Callable[..., aiohttp.ClientSession]:
-    """直连会话工厂（不注入任何代理）。"""
-    return aiohttp.ClientSession
+def parse_cookie_string(cookie_text: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for pair in str(cookie_text or "").split(";"):
+        part = pair.strip()
+        if not part or "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key:
+            cookies[key] = val
+    return cookies
 
 
 T = TypeVar("T")

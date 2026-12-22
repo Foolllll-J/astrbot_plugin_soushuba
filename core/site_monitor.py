@@ -23,8 +23,7 @@ class SiteMonitorService:
         monitor_failure_recheck_delay: int,
         get_kv_data: Callable[[str, dict], Awaitable[dict]],
         put_kv_data: Callable[[str, dict], Awaitable[None]],
-        session_factory,
-        direct_session_factory,
+        session_pool,
         subscribers_key: str = "status_monitor_subscribers",
     ):
         self.url_resolver = url_resolver
@@ -33,8 +32,7 @@ class SiteMonitorService:
         self.monitor_failure_recheck_delay = monitor_failure_recheck_delay
         self.get_kv_data = get_kv_data
         self.put_kv_data = put_kv_data
-        self.session_factory = session_factory
-        self.direct_session_factory = direct_session_factory
+        self.session_pool = session_pool
         self.subscribers_key = subscribers_key
 
         self._monitor_stop_event = asyncio.Event()
@@ -99,7 +97,7 @@ class SiteMonitorService:
         return True
 
     def _has_proxy(self) -> bool:
-        return bool(getattr(self.session_factory, "proxy_url", "") or "")
+        return self.session_pool.has_proxy
 
     async def _probe(
         self, target_url: str, site_key: str
@@ -109,8 +107,10 @@ class SiteMonitorService:
                 lambda session: self.url_resolver.probe_site_access(
                     session, target_url, site_key
                 ),
-                self.direct_session_factory,
-                self.session_factory if self._has_proxy() else None,
+                self.session_pool.factory("anon", use_proxy=False),
+                self.session_pool.factory("anon", use_proxy=True)
+                if self._has_proxy()
+                else None,
                 log_label=f"[状态监控] {site_key} 探测 ",
             )
         except (ProxyError, *NETWORK_ERRORS) as e:
@@ -140,8 +140,8 @@ class SiteMonitorService:
         need_fresh = has_current
         resolved_url = await self.url_resolver.resolve_nav_url(
             site_key,
-            self.session_factory,
-            self.direct_session_factory,
+            self.session_pool.factory("anon", use_proxy=True),
+            self.session_pool.factory("anon", use_proxy=False),
             force_refresh=need_fresh,
         )
 

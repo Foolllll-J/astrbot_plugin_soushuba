@@ -1,6 +1,7 @@
 import aiohttp
 from bs4 import BeautifulSoup
 from typing import List, Optional
+import hashlib
 import os
 import re
 import random
@@ -13,9 +14,10 @@ from .core.url_resolver import UrlResolver
 from .core.search_service import SearchService
 from .core.download_service import SsbDownloadService
 from .core.http_session import (
-    build_session_factory,
-    build_direct_session_factory,
+    NETWORK_ERRORS,
+    SessionPool,
     describe_error,
+    parse_cookie_string,
     run_with_fallback,
     ProxyError,
 )
@@ -52,8 +54,20 @@ class SoushuBaLinkExtractorPlugin(Star):
             "failure_recheck_delay",
             self.DEFAULT_MONITOR_FAILURE_RECHECK_DELAY,
         )
-        self.session_factory = build_session_factory(self.plugin_config)
-        self.direct_session_factory = build_direct_session_factory()
+        self.session_pool = SessionPool(
+            str(self.plugin_config.get("proxy_url", "") or "")
+        )
+        ssb_auth = str(auth_cfg.get("ssb", "") or "")
+        ssb_username = ssb_auth.split("&", 1)[0] if "&" in ssb_auth else ""
+        self.ssb_identity = f"ssb:{ssb_username}" if ssb_username else "ssb:default"
+        sxsy_cookie = str((auth_cfg.get("sxsy", {}) or {}).get("cookie", "") or "")
+        cookie_tag = (
+            hashlib.sha1(sxsy_cookie.encode("utf-8")).hexdigest()[:8]
+            if sxsy_cookie
+            else "default"
+        )
+        self.sxsy_identity = f"sxsy:{cookie_tag}"
+        self.ssb_login_lock = self.session_pool.login_lock(self.ssb_identity)
 
         self.data_dir = StarTools.get_data_dir("astrbot_plugin_soushuba")
         os.makedirs(self.data_dir, exist_ok=True)
@@ -65,7 +79,20 @@ class SoushuBaLinkExtractorPlugin(Star):
             self.search_result_count,
             self.ssb_cookie_file,
             self.url_resolver,
+            login_lock=self.ssb_login_lock,
         )
+        if ssb_username:
+            self.session_pool.register_seed(
+                self.ssb_identity,
+                lambda jar: jar.update_cookies(
+                    self.search_service._load_ssb_cookies(ssb_username)
+                ),
+            )
+        if sxsy_cookie:
+            self.session_pool.register_seed(
+                self.sxsy_identity,
+                lambda jar: jar.update_cookies(parse_cookie_string(sxsy_cookie)),
+            )
         self.ssb_cache = UserSearchCache()
         self.selections = ActiveSelectionStore()
         self.ssb_download = SsbDownloadService(
@@ -77,6 +104,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             self.put_kv_data,
             auth_cfg,
             download_cfg,
+            login_lock=self.ssb_login_lock,
         )
         allow_users = download_cfg.get("allow_users", ["0"])
         ban_download_users = download_cfg.get("ban_download_users", [])
@@ -88,18 +116,18 @@ class SoushuBaLinkExtractorPlugin(Star):
             self.search_service,
             self.ssb_download,
             self.ssb_cache,
-            self.session_factory,
-            self.direct_session_factory,
+            self.session_pool,
             self.selections,
+            identity=self.ssb_identity,
         )
         self.sxsy_cache = UserSearchCache()
         self.sxsy_flow = SxsyFlow(
             self.search_service,
             self.ssb_download,
             self.sxsy_cache,
-            self.session_factory,
-            self.direct_session_factory,
+            self.session_pool,
             self.selections,
+            identity=self.sxsy_identity,
         )
         self.site_monitor = SiteMonitorService(
             url_resolver=self.url_resolver,
@@ -108,8 +136,7 @@ class SoushuBaLinkExtractorPlugin(Star):
             monitor_failure_recheck_delay=self.monitor_failure_recheck_delay,
             get_kv_data=self.get_kv_data,
             put_kv_data=self.put_kv_data,
-            session_factory=self.session_factory,
-            direct_session_factory=self.direct_session_factory,
+            session_pool=self.session_pool,
             subscribers_key=self.MONITOR_SUBSCRIBERS_KEY,
         )
 
@@ -158,11 +185,15 @@ class SoushuBaLinkExtractorPlugin(Star):
         args = event.message_str.strip().split(maxsplit=1)
         if len(args) < 2:
             try:
-                async with self.session_factory() as session:
+                async with self.session_pool.acquire(
+                    "anon", use_proxy=True
+                ) as session:
                     nav_link = await self._extract_sxsy_nav_link(session)
             except ProxyError:
                 logger.warning("[SXSY] 代理连接失败，回退直连获取导航链接...")
-                async with aiohttp.ClientSession() as session:
+                async with self.session_pool.acquire(
+                    "anon", use_proxy=False
+                ) as session:
                     nav_link = await self._extract_sxsy_nav_link(session)
             except Exception as e:
                 logger.error(f"[获取sxsy导航链接] 错误: {describe_error(e)}")
@@ -276,11 +307,14 @@ class SoushuBaLinkExtractorPlugin(Star):
     async def _find_nav_links(self, session, target_urls, link_regex) -> list:
         """Collect all nav links from a list of nav URLs using given session."""
         collected: List[str] = []
+        transport_error: BaseException | None = None
+        got_response = False
         for url in target_urls:
             try:
                 async with session.get(
                     url, headers=self.headers, timeout=10
                 ) as response:
+                    got_response = True
                     if response.status != 200:
                         logger.warning(f"[导航解析] {url} HTTP {response.status}")
                         continue
@@ -299,17 +333,23 @@ class SoushuBaLinkExtractorPlugin(Star):
             except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
                 raise
             except Exception as e:
+                if isinstance(e, NETWORK_ERRORS):
+                    transport_error = transport_error or e
                 logger.warning(f"[导航解析] {url} 请求失败: {describe_error(e)}")
                 continue
+        # 只有没收到任何正常响应且存在链路错误时才触发回退；正常响应解析不到链接属于站点状态
+        if not collected and not got_response and transport_error is not None:
+            raise transport_error
         return collected
 
     async def _collect_nav_links(self, target_navs, link_regex, log_label) -> list:
-        has_proxy = bool(getattr(self.session_factory, "proxy_url", "") or "")
+        has_proxy = self.session_pool.has_proxy
         return await run_with_fallback(
             lambda session: self._find_nav_links(session, target_navs, link_regex),
-            self.session_factory,
-            self.direct_session_factory if has_proxy else None,
-            retry_if=lambda links: not links,
+            self.session_pool.factory("anon", use_proxy=True),
+            self.session_pool.factory("anon", use_proxy=False)
+            if has_proxy
+            else None,
             log_label=log_label,
         )
 
@@ -335,6 +375,8 @@ class SoushuBaLinkExtractorPlugin(Star):
         except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
             raise
         except Exception as e:
+            if isinstance(e, NETWORK_ERRORS):
+                raise
             logger.warning(f"[导航解析] {url} 请求失败: {describe_error(e)}")
         return collected
 
@@ -381,10 +423,14 @@ class SoushuBaLinkExtractorPlugin(Star):
     async def jm_command(self, event: AstrMessageEvent):
         """获取禁漫天堂的网址和APP下载地址"""
         try:
-            links = await self._find_jm_links(self.session_factory)
+            links = await self._find_jm_links(
+                self.session_pool.factory("anon", use_proxy=True)
+            )
         except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
             logger.warning("[JM] 代理连接失败，回退直连获取网址...")
-            links = await self._find_jm_links(aiohttp.ClientSession)
+            links = await self._find_jm_links(
+                self.session_pool.factory("anon", use_proxy=False)
+            )
         sites = links.get("sites") or []
         app = links.get("app")
         if sites or app:
@@ -434,13 +480,14 @@ class SoushuBaLinkExtractorPlugin(Star):
     @filter.command("uaa", alias={"有爱爱"})
     async def uaa_command(self, event: AstrMessageEvent):
         """获取有爱爱的网址"""
-        has_proxy = bool(getattr(self.session_factory, "proxy_url", "") or "")
+        has_proxy = self.session_pool.has_proxy
         try:
             links = await run_with_fallback(
                 self._find_uaa_links,
-                self.session_factory,
-                self.direct_session_factory if has_proxy else None,
-                retry_if=lambda links: not links,
+                self.session_pool.factory("anon", use_proxy=True),
+                self.session_pool.factory("anon", use_proxy=False)
+                if has_proxy
+                else None,
                 log_label="[UAA] ",
             )
         except Exception as e:
@@ -454,4 +501,5 @@ class SoushuBaLinkExtractorPlugin(Star):
 
     async def terminate(self):
         await self.site_monitor.stop()
+        await self.session_pool.close()
         logger.debug("搜书吧链接获取插件已卸载")

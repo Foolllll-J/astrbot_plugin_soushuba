@@ -4,6 +4,7 @@ import os
 import re
 import time
 import asyncio
+from contextlib import nullcontext
 from typing import Optional, Iterable
 from urllib.parse import urljoin, urlparse, urlencode
 
@@ -42,12 +43,14 @@ class SearchService:
         search_result_count: int,
         ssb_cookie_file: str,
         url_resolver: UrlResolver,
+        login_lock=None,
     ):
         self.headers = headers
         self.auth_cfg = auth_cfg or {}
         self.search_result_count = search_result_count
         self.ssb_cookie_file = ssb_cookie_file
         self.url_resolver = url_resolver
+        self._login_lock = login_lock
         self.last_ssb_search_time = 0
         self._allow_users: list[str] = []
         self._ban_download_users: list[str] = []
@@ -514,33 +517,29 @@ class SearchService:
         base_url = f"{parsed.scheme}://{parsed.netloc}/"
         logger.debug(f"[SSB 搜索] 使用 Base URL: {base_url}")
 
-        cookies = self._load_ssb_cookies(username)
-        if cookies:
-            session.cookie_jar.update_cookies(cookies)
-            logger.debug(f"[SSB 搜索] 已加载账号 {username} 的历史 Cookie")
-
         check_url = urljoin(base_url, "home.php?mod=spacecp")
-        is_logged_in = False
-        try:
-            async with session.get(
-                check_url, headers=self.headers, timeout=10, ssl=False
-            ) as resp:
-                final_url = str(resp.url)
-                html = await self.url_resolver.get_text(resp)
-                if "登录" not in final_url and username in html:
-                    is_logged_in = True
-                    logger.debug(f"[SSB 搜索] Cookie 验证有效: {username}")
-        except Exception as e:
-            logger.warning(f"[SSB 搜索] Cookie 验证异常: {describe_error(e)}")
+        async with self._login_lock or nullcontext():
+            is_logged_in = False
+            try:
+                async with session.get(
+                    check_url, headers=self.headers, timeout=10, ssl=False
+                ) as resp:
+                    final_url = str(resp.url)
+                    html = await self.url_resolver.get_text(resp)
+                    if "登录" not in final_url and username in html:
+                        is_logged_in = True
+                        logger.debug(f"[SSB 搜索] Cookie 验证有效: {username}")
+            except Exception as e:
+                logger.warning(f"[SSB 搜索] Cookie 验证异常: {describe_error(e)}")
 
-        if not is_logged_in:
-            logger.debug(f"[SSB 搜索] Cookie 失效或未登录，尝试登录: {username}")
-            login_ok, login_message, login_reason = await self._ssb_login(
-                session, base_url, username, password, max_attempts=max_attempts
-            )
-            if not login_ok:
-                url_stale = self.is_ssb_url_stale_login_reason(login_reason)
-                return False, f"❌ {login_message}", [], url_stale
+            if not is_logged_in:
+                logger.debug(f"[SSB 搜索] Cookie 失效或未登录，尝试登录: {username}")
+                login_ok, login_message, login_reason = await self._ssb_login(
+                    session, base_url, username, password, max_attempts=max_attempts
+                )
+                if not login_ok:
+                    url_stale = self.is_ssb_url_stale_login_reason(login_reason)
+                    return False, f"❌ {login_message}", [], url_stale
 
         search_url = urljoin(base_url, "search.php?mod=forum")
 

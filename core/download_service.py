@@ -7,11 +7,11 @@ import json
 import base64
 import subprocess
 import datetime
+from contextlib import nullcontext
 from typing import List, Optional
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, unquote, quote
 
 import aiohttp
-from yarl import URL
 from bs4 import BeautifulSoup
 from astrbot.api import logger
 import astrbot.api.message_components as Comp
@@ -45,6 +45,7 @@ class SsbDownloadService:
         put_kv_data=None,
         auth_cfg: dict | None = None,
         download_cfg: dict | None = None,
+        login_lock=None,
     ):
         self.headers = headers
         self.data_dir = data_dir
@@ -52,6 +53,7 @@ class SsbDownloadService:
         self.search_service = search_service
         self.auth_cfg = auth_cfg or {}
         self.download_cfg = download_cfg or {}
+        self._login_lock = login_lock
         self.block_attachment_exts = {
             str(ext).strip().lstrip(".").lower()
             for ext in (self.download_cfg.get("block_attachment_exts") or [])
@@ -236,32 +238,6 @@ class SsbDownloadService:
             if parsed.scheme and parsed.netloc:
                 headers["Origin"] = f"{parsed.scheme}://{parsed.netloc}"
         return headers
-
-    def _parse_cookie_string(self, cookie_text: str) -> dict:
-        cookies: dict[str, str] = {}
-        for pair in cookie_text.split(";"):
-            part = pair.strip()
-            if not part or "=" not in part:
-                continue
-            key, val = part.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if key:
-                cookies[key] = val
-        return cookies
-
-    def _ensure_sxsy_session_cookies(
-        self, session: aiohttp.ClientSession, base_url: str
-    ) -> None:
-        cookie = str(
-            ((self.auth_cfg.get("sxsy", {}) or {}).get("cookie", "") or "")
-        ).strip()
-        if not cookie:
-            return
-        jar_data = self._parse_cookie_string(cookie)
-        if not jar_data:
-            return
-        session.cookie_jar.update_cookies(jar_data, response_url=URL(base_url))
 
     def _decode_sxsy_obfuscated_html(self, raw_html: str) -> str:
         if not raw_html:
@@ -927,7 +903,6 @@ console.log(JSON.stringify(captured));
     ) -> tuple[List[SsbAttachment], str]:
         logger.debug(f"[SXSY 下载] 抓取帖子附件: {post_url}")
         base_url = self.url_resolver.normalize_base_url(post_url)
-        self._ensure_sxsy_session_cookies(session, base_url)
         patch_url = urljoin(base_url, "misc.php?mod=patch")
         try:
             async with session.get(
@@ -1175,8 +1150,6 @@ console.log(JSON.stringify(captured));
             return ("mod=attachment" in lowered) or ("attachment.php" in lowered)
 
         post_url = attachment.post_url or attachment.url
-        base_url = self.url_resolver.normalize_base_url(post_url)
-        self._ensure_sxsy_session_cookies(session, base_url)
         download_url = (
             attachment.download_url
             if _is_real_download_url(attachment.download_url)
@@ -1611,35 +1584,31 @@ console.log(JSON.stringify(captured));
 
         username, password = ssb_auth.split("&", 1)
 
-        cookies = self.search_service._load_ssb_cookies(username)
-        if cookies:
-            session.cookie_jar.update_cookies(cookies)
-            logger.debug(f"[SSB 下载] 已加载账号 {username} 的历史 Cookie")
-
         check_url = urljoin(base_url, "home.php?mod=spacecp")
-        try:
-            async with session.get(
-                check_url, headers=self.headers, timeout=10, ssl=False
-            ) as resp:
-                final_url = str(resp.url)
-                html = await self.url_resolver.get_text(resp)
-                if self._is_shell_page(html):
-                    logger.warning("[SSB 下载] 登录校验页被 JS 验证拦截")
-                    raise SsbShellChallenge()
-                if "登录" not in final_url and username in html:
-                    logger.debug(f"[SSB 下载] Cookie 验证有效: {username}")
-                    return True, "已登录"
-        except SsbShellChallenge:
-            raise
-        except Exception as e:
-            logger.warning(f"[SSB 下载] Cookie 验证异常: {describe_error(e)}")
+        async with self._login_lock or nullcontext():
+            try:
+                async with session.get(
+                    check_url, headers=self.headers, timeout=10, ssl=False
+                ) as resp:
+                    final_url = str(resp.url)
+                    html = await self.url_resolver.get_text(resp)
+                    if self._is_shell_page(html):
+                        logger.warning("[SSB 下载] 登录校验页被 JS 验证拦截")
+                        raise SsbShellChallenge()
+                    if "登录" not in final_url and username in html:
+                        logger.debug(f"[SSB 下载] Cookie 验证有效: {username}")
+                        return True, "已登录"
+            except SsbShellChallenge:
+                raise
+            except Exception as e:
+                logger.warning(f"[SSB 下载] Cookie 验证异常: {describe_error(e)}")
 
-        logger.debug(f"[SSB 下载] Cookie 失效或未登录，尝试登录: {username}")
-        if await self.search_service._ssb_login(
-            session, base_url, username, password, max_attempts=max_attempts
-        ):
-            return True, "登录成功"
-        return False, "登录失败，请检查账密配置。"
+            logger.debug(f"[SSB 下载] Cookie 失效或未登录，尝试登录: {username}")
+            if await self.search_service._ssb_login(
+                session, base_url, username, password, max_attempts=max_attempts
+            ):
+                return True, "登录成功"
+            return False, "登录失败，请检查账密配置。"
 
     async def download_attachment(
         self,

@@ -15,22 +15,28 @@ class SxsyFlow:
         search_service: SearchService,
         download_service: SsbDownloadService,
         cache: UserSearchCache,
-        session_factory,
-        direct_session_factory,
+        session_pool,
         selections: ActiveSelectionStore,
+        identity: str = "sxsy",
     ):
         self.search_service = search_service
         self.download_service = download_service
         self.cache = cache
         self.selections = selections
-        self.session_factory = session_factory
-        self.direct_session_factory = direct_session_factory
+        self.session_pool = session_pool
+        self.identity = identity
 
     def _get_user_id(self, event) -> str:
         return str(event.get_sender_id())
 
     def _has_proxy(self) -> bool:
-        return bool(getattr(self.session_factory, "proxy_url", "") or "")
+        return self.session_pool.has_proxy
+
+    def _anon_factory(self, use_proxy: bool = False):
+        return self.session_pool.factory("anon", use_proxy=use_proxy)
+
+    def _account_factory(self, use_proxy: bool = False):
+        return self.session_pool.factory(self.identity, use_proxy=use_proxy)
 
     def _is_index_arg(self, arg: str) -> bool:
         return arg.isdigit()
@@ -44,10 +50,10 @@ class SxsyFlow:
     async def _search_body(self, keyword: str, base_url: str, use_proxy: bool):
         if use_proxy:
             attempts = None
-            factory = self.session_factory
+            factory = self._account_factory(True)
         else:
             attempts = 1 if self._has_proxy() else None
-            factory = self.direct_session_factory
+            factory = self._account_factory(False)
         async with factory() as session:
             return await self.search_service.sxsy_search(
                 session, keyword, base_url, max_attempts=attempts
@@ -79,7 +85,9 @@ class SxsyFlow:
         result = self._search_failure()
         for attempt in range(2):
             base_url = await self.search_service.resolve_nav_url(
-                "sxsy", self.session_factory, self.direct_session_factory
+                "sxsy",
+                self._anon_factory(True),
+                self._anon_factory(False),
             )
             if not base_url:
                 return False, SearchService.SXSY_URL_NOT_FOUND_MESSAGE, []
@@ -195,8 +203,8 @@ class SxsyFlow:
             lambda session: self._exec_post_selection(
                 session, event, post, user_id, progress_sent
             ),
-            self.direct_session_factory,
-            self.session_factory if self._has_proxy() else None,
+            self._account_factory(False),
+            self._account_factory(True) if self._has_proxy() else None,
             log_label="[SXSY 帖子] ",
         )
         for result in results:
@@ -255,8 +263,8 @@ class SxsyFlow:
             lambda session: self._exec_attachment_selection(
                 session, event, index, user_id, attachments, progress_sent
             ),
-            self.direct_session_factory,
-            self.session_factory if self._has_proxy() else None,
+            self._account_factory(False),
+            self._account_factory(True) if self._has_proxy() else None,
             log_label="[SXSY 下载] ",
         )
         for result in results:

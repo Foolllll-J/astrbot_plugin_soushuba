@@ -179,6 +179,8 @@ class UrlResolver:
         except Exception as e:
             if is_definitely_proxy_error(e):
                 raise ProxyError(describe_error(e)) from e
+            if isinstance(e, NETWORK_ERRORS):
+                raise
             logger.warning(
                 f"[SXSY 网址解析] 获取导航站页面失败: {describe_error(e)}"
             )
@@ -274,7 +276,6 @@ class UrlResolver:
                 _resolve,
                 proxy_factory,
                 direct_factory if has_proxy else None,
-                retry_if=lambda url: not url,
                 log_label=f"[{site_key.upper()} 导航站] ",
             )
         except (ProxyError, *NETWORK_ERRORS) as e:

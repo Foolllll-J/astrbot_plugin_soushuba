@@ -13,22 +13,28 @@ class SsbFlow:
         search_service: SearchService,
         download_service: SsbDownloadService,
         cache: UserSearchCache,
-        session_factory,
-        direct_session_factory,
+        session_pool,
         selections: ActiveSelectionStore,
+        identity: str = "ssb",
     ):
         self.search_service = search_service
         self.download_service = download_service
         self.cache = cache
         self.selections = selections
-        self.session_factory = session_factory
-        self.direct_session_factory = direct_session_factory
+        self.session_pool = session_pool
+        self.identity = identity
 
     def _get_user_id(self, event) -> str:
         return str(event.get_sender_id())
 
     def _has_proxy(self) -> bool:
-        return bool(getattr(self.session_factory, "proxy_url", "") or "")
+        return self.session_pool.has_proxy
+
+    def _anon_factory(self, use_proxy: bool = False):
+        return self.session_pool.factory("anon", use_proxy=use_proxy)
+
+    def _account_factory(self, use_proxy: bool = False):
+        return self.session_pool.factory(self.identity, use_proxy=use_proxy)
 
     def _login_attempts(self):
         """有代理时链路本身有兜底，登录阶段不再本地重试，避免重复等待。"""
@@ -47,7 +53,9 @@ class SsbFlow:
         """直连优先，链路异常回退代理；疑似网址失效时刷新缓存重试一次。"""
         for attempt in range(2):
             base_url = await self.search_service.resolve_nav_url(
-                "ssb", self.session_factory, self.direct_session_factory
+                "ssb",
+                self._anon_factory(True),
+                self._anon_factory(False),
             )
             if not base_url:
                 return False, SearchService.SSB_URL_NOT_FOUND_MESSAGE, []
@@ -59,8 +67,8 @@ class SsbFlow:
                         base_url,
                         max_attempts=self._login_attempts(),
                     ),
-                    self.direct_session_factory,
-                    self.session_factory if self._has_proxy() else None,
+                    self._account_factory(False),
+                    self._account_factory(True) if self._has_proxy() else None,
                     log_label="[SSB 搜索] ",
                 )
             except NETWORK_ERRORS as e:
@@ -76,8 +84,8 @@ class SsbFlow:
     async def _exec_find_ssb_url(self):
         return await self.search_service.resolve_nav_url(
             "ssb",
-            self.session_factory,
-            self.direct_session_factory,
+            self._anon_factory(True),
+            self._anon_factory(False),
             force_refresh=True,
         )
 
@@ -194,8 +202,8 @@ class SsbFlow:
                 lambda session: self._exec_post_selection(
                     session, event, post, user_id, progress_sent
                 ),
-                self.direct_session_factory,
-                self.session_factory if self._has_proxy() else None,
+                self._account_factory(False),
+                self._account_factory(True) if self._has_proxy() else None,
                 extra_errors=(SsbShellChallenge,),
                 log_label="[SSB 帖子] ",
             )
@@ -271,8 +279,8 @@ class SsbFlow:
                 lambda session: self._exec_attachment_selection(
                     session, event, index, user_id, attachments, progress_sent
                 ),
-                self.direct_session_factory,
-                self.session_factory if self._has_proxy() else None,
+                self._account_factory(False),
+                self._account_factory(True) if self._has_proxy() else None,
                 extra_errors=(SsbShellChallenge,),
                 log_label="[SSB 下载] ",
             )
